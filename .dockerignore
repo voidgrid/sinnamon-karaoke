@@ -1,0 +1,13 @@
+# What the image build must not be sent: the git history, local caches,
+# working data and credentials. The Dockerfiles only copy requirements.txt
+# and app/.
+.git/
+.github/
+.claude/
+.cache/
+.dev/
+reference/
+.env
+**/.env
+**/__pycache__/
+whisper-sycl/

@@ -1,0 +1,108 @@
+# Idoru variant: NVIDIA RTX 4070 (CUDA). See Dockerfile.harbinger for the
+# Intel/SYCL variant - the two are separate images with unrelated base images
+# and GPU runtimes, not one Dockerfile with a build ARG (see CLAUDE.md "Dual-host
+# transcriber backend").
+#
+# No custom transcriber wrapper needed here: karaoke-gen's built-in local
+# whisper (whisper-timestamped/torch) already supports device="cuda" natively
+# (confirmed by reading transcribers/local_whisper.py directly) - it just needs
+# a CUDA-enabled torch and an NVIDIA GPU reservation in the compose file, both
+# handled by this image + the idoru/sinnamon-karaoke docker-compose.yaml in the
+# homelab repo. WHISPER_DEVICE=cuda set there, not baked in here, so the same
+# image would still run (on CPU) if the GPU reservation were ever dropped.
+#
+# Plain ubuntu:24.04 base, NOT pytorch/pytorch - a real build+run on
+# 2026-08-15 showed two things: (1) pip's dependency resolution replaces the
+# pytorch/pytorch base image's own torch regardless (its pinned CUDA 12.4
+# build got upgraded to 2.13.0+cu130, pulled in by another requirement, with
+# its own bundled CUDA 13 runtime libs) - so that base wasn't buying anything;
+# (2) pytorch/pytorch's Ubuntu 22.04 base ships ffmpeg 4.4.2, which cannot mux
+# raw PCM audio into an MP4 container - upstream karaoke_gen's own
+# karaoke_finalise.py does exactly that in remux_with_instrumental(), and
+# failed with "Could not find tag for codec pcm_s16le in stream #1, codec not
+# currently supported in container" on a real JFK-sample smoke test run.
+# Dockerfile.harbinger's Ubuntu 24.04 base (intel/deep-learning-essentials)
+# ships a newer ffmpeg that handles this fine - matching that OS version here
+# fixes it and avoids re-deriving this bug on a third host later.
+FROM ubuntu:24.04
+WORKDIR /app
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        python3 python3-venv python3-dev build-essential ffmpeg fonts-dejavu-core curl unzip && \
+    rm -rf /var/lib/apt/lists/*
+
+# Matches Dockerfile.harbinger's approach: Ubuntu's system Python is
+# externally-managed (PEP 668) - use a venv rather than --break-system-packages.
+RUN python3 -m venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+
+# deno: JS runtime yt-dlp needs to solve YouTube's signature/n-challenges
+# (app/core/youtube.py) - without it, yt-dlp falls back to a less reliable
+# client-impersonation extraction path that 403s far more often. Confirmed
+# by direct testing, not assumed (see CLAUDE.md "YouTube audio download
+# reliability"). The actual challenge-solver script is fetched from GitHub
+# and cached on first real use at runtime, not baked in here - unlike
+# spacy/nltk below, it needs a specific yt-dlp/deno invocation to populate
+# the cache, and pinning it to a fixed sample video at build time seemed more
+# fragile than a one-time ~KB fetch on first real job.
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/opt/deno sh
+ENV PATH=/opt/deno/bin:$PATH
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# karaoke-gen's lyrics correction pipeline needs these at runtime for syllable
+# counting (spacy) and pronunciation lookup (nltk's cmudict) - not pip
+# dependencies, so not pulled in by requirements.txt. Bake in at build time
+# rather than lazy-downloading on first request (self-hosted, no guaranteed
+# internet access at runtime).
+RUN python -m spacy download en_core_web_sm && \
+    python -m nltk.downloader cmudict
+
+COPY app/ app/
+
+# Tailwind CSS, compiled at build time from app/static/tailwind.src.css into
+# app/static/styles.css - standalone CLI binary, not npm/Node (matches this
+# project's "no Node in the image" decision, CLAUDE.md "Web app
+# architecture"). Also avoids the Tailwind Play CDN <script> tag entirely -
+# that does JIT compilation in the browser on every page load and Tailwind's
+# own docs say it's not meant for production; a compiled static stylesheet
+# is both more correct and doesn't depend on the browser being able to reach
+# a CDN at all (the user's LAN blocks some CDN domains via AdGuard).
+# Binary removed after use - a build tool, not a runtime dependency.
+RUN curl -sLo /tmp/tailwindcss https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.3/tailwindcss-linux-x64 && \
+    chmod +x /tmp/tailwindcss && \
+    /tmp/tailwindcss -i app/static/tailwind.src.css -o app/static/styles.css --minify && \
+    rm /tmp/tailwindcss
+
+ENV OUTPUT_DIR=/data/output \
+    CACHE_DIR=/data/cache \
+    UPLOAD_DIR=/data/uploads
+RUN mkdir -p /data/output /data/cache /data/uploads
+
+# Run as UID/GID 1000, not root - explicit user request (2026-08-15): this
+# is the user's own account on both Harbinger and Idoru, so files this
+# container writes into bind-mounted host directories (/data/karaoke,
+# cache, uploads) come out owned by them, not root - no sudo needed to
+# manage/delete job output afterward (root-owned leftovers from before this
+# change were the concrete problem that prompted it). This base image
+# (ubuntu:24.04) already ships a preexisting "ubuntu" user at exactly
+# uid/gid 1000 - reusing it rather than creating a second, confirmed by
+# checking the base image directly before assuming. NVIDIA GPU access for
+# this user is handled by nvidia-container-toolkit's device injection at
+# container start (deploy.resources.reservations in docker-compose.yaml),
+# unrelated to this USER directive - not yet verified working non-root on
+# this exact setup, confirm on first real rebuild.
+# /app (WORKDIR) also needs to be writable, not just /data/* - audio-separator
+# writes an intermediate output file to a relative (cwd-based) path during
+# separation, not the track_output_dir we pass it - confirmed by a real
+# "[Errno 2] No such file or directory" failure with /app root-owned.
+RUN chown -R 1000:1000 /app /data/output /data/cache /data/uploads
+USER 1000:1000
+ENV HOME=/home/ubuntu
+
+# 8001: the lyric-review UI, runs as a genuinely separate server - see
+# app/main.py (same reasoning as Dockerfile.harbinger's identical EXPOSE).
+EXPOSE 8000 8001
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

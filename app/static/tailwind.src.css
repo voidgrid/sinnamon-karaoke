@@ -1,0 +1,7 @@
+@import "tailwindcss";
+
+/* Explicit @source paths rather than relying on v4's automatic content
+   detection (which scans from cwd respecting .gitignore) - deterministic
+   inside a fresh container build with no .git directory context. */
+@source "./index.html";
+@source "./app.js";

@@ -1,0 +1,788 @@
+import json
+import logging
+import os
+import shutil
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+from PIL import Image
+
+from karaoke_gen.lyrics_transcriber.core.config import LyricsConfig, OutputConfig, TranscriberConfig
+from karaoke_gen.lyrics_transcriber.core.controller import LyricsTranscriber
+from karaoke_gen.lyrics_transcriber.lyrics.user_input_provider import UserInputProvider
+from karaoke_gen.lyrics_transcriber.output.video import VideoGenerator
+from karaoke_gen.utils import sanitize_filename
+
+from app.config import Settings
+from app.core.ass_timing import parse_ass_lines, rescale_line, set_line_word_boundaries, shift_ass_file
+from app.core.finalize import finalize
+from app.core.jobs import JobManager
+from app.core.reference_first_corrector import ReferenceFirstCorrector, build_correct_lyrics_override
+from app.core.review import build_review_hook
+from app.core.review_proxy import review_proxy
+from app.core.screens import generate_title_and_end_screens
+from app.core.separation import separate_audio
+from app.core.youtube import download_youtube_audio
+from app.transcribers import build_transcribers
+
+logger = logging.getLogger(__name__)
+
+JOB_META_FILENAME = "job_meta.json"
+
+
+def _normalize_image_to_png(src_path: str, dest_dir: str, name: str) -> str:
+    """Re-saves an uploaded image (jpg/png/webp/whatever) as PNG.
+
+    Works around a real bug in karaoke_gen.video_generator.VideoGenerator.
+    _handle_existing_image(): it only produces the required companion ".jpg"
+    output when the *input* extension isn't already ".jpg" - a .jpg input
+    skips that branch entirely (no else-copy fallback), so
+    KaraokeFinalise's later "Input file title_jpg not found" check fails.
+    Confirmed by reading the method directly after a real job failed this
+    way. Normalizing every upload to .png here sidesteps the bug for all
+    three input formats uniformly, rather than special-casing just .jpg.
+    """
+    image = Image.open(src_path)
+    if image.mode not in ("RGB", "RGBA"):
+        image = image.convert("RGB")
+    dest_path = os.path.join(dest_dir, f"{name}.png")
+    image.save(dest_path)
+    return dest_path
+
+
+def _resolve_unique_dir_name(base_name: str, *existing_parents: str) -> str:
+    """Picks base_name, or "base_name (2)", "(3)", ... on collision against
+    any of the given parent directories.
+
+    Resolved once, upfront, and reused for both the cache and output
+    directories so they always correlate 1:1 by name (explicit user
+    request, 2026-08-15) - replacing the old scheme where cache used the
+    job's UUID and only the output directory got a human name. Safe as a
+    plain exists-then-create check only because JobManager runs one job at
+    a time (max_workers=1, see app/core/jobs.py).
+    """
+    name = base_name
+    n = 2
+    while any(os.path.exists(os.path.join(parent, name)) for parent in existing_parents):
+        name = f"{base_name} ({n})"
+        n += 1
+    return name
+
+
+def _consolidate_inputs_into_cache_dir(
+    cache_job_dir: str,
+    job_id: str,
+    settings: Settings,
+    audio_filepath: Optional[str],
+    youtube_url: Optional[str],
+    job_manager: JobManager,
+) -> str:
+    """Resolves the job's audio into cache_job_dir and returns its path.
+
+    Explicit user request (2026-08-15): "keep everything I'd need to clean
+    up or reprocess" in the same named directory - not scattered across a
+    separate job-id-keyed upload_dir. A YouTube download already lands
+    directly in cache_job_dir (nothing to move). An uploaded file starts in
+    settings.upload_dir/<job_id>/ (saved there by the route handler, before
+    this job's resolved directory name is known) and gets moved in here.
+
+    Does NOT clean up upload_dir/<job_id>/ - the same directory also holds
+    the (not-yet-processed-at-this-point) start/lyrics-background/end image
+    uploads, if any. A real bug on the first live run: this function used to
+    rmtree that directory right after moving the audio out, which deleted
+    the images before _normalize_image_to_png() got a chance to read them
+    ("[Errno 2] No such file or directory" on a real job). Cleanup now
+    happens once, later in run_pipeline(), after every upload_dir/<job_id>/
+    file has actually been consumed.
+    """
+    if audio_filepath is None:
+        job_manager.set_stage(job_id, "downloading audio")
+        audio_filepath = download_youtube_audio(youtube_url, cache_job_dir)
+    else:
+        dest = os.path.join(cache_job_dir, f"source{os.path.splitext(audio_filepath)[1]}")
+        shutil.move(audio_filepath, dest)
+        audio_filepath = dest
+
+    return audio_filepath
+
+
+def _write_job_meta(cache_job_dir: str, **fields) -> None:
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    existing = {}
+    if os.path.isfile(meta_path):
+        with open(meta_path) as f:
+            existing = json.load(f)
+    existing.update(fields)
+    with open(meta_path, "w") as f:
+        json.dump(existing, f, indent=2)
+
+
+def _finalize_and_export(
+    job_id: str,
+    job_manager: JobManager,
+    cache_job_dir: str,
+    final_output_dir: str,
+    base_name: str,
+    styles: dict,
+    audio_filepath: str,
+    backing_vocals_audio: Optional[str],
+    clean_instrumental: Optional[str],
+    output_format: str,
+) -> Dict[str, str]:
+    """Mux instrumental audio, encode final video(s)/CDG, copy the finished
+    deliverables into final_output_dir. Shared by both a fresh run_pipeline()
+    call and reprocess_job() - this is the expensive-but-not-as-expensive-as-
+    transcription step that reprocessing re-runs, while transcription and
+    separation stay cached.
+
+    croonify-style three MP4 variants (explicit user request, 2026-08-15) -
+    with vocals / backing vocals only / no vocals, each with title/end
+    screens and lyrics overlay, not just raw audio-only downloads. Each
+    variant is a separate KaraokeFinalise.process() run (it only supports
+    one audio track per call) in its own subdirectory - KaraokeFinalise
+    parses artist/title from its "(With Vocals)" input filename and derives
+    all output filenames from that, so same-named runs in the same
+    directory would overwrite each other; subdirectories avoid needing to
+    rename anything. Shared inputs (the lyrics-overlay video, title/end
+    screens) are hardlinked in, not copied - same filesystem, no reason to
+    duplicate multi-hundred-MB files three times just to satisfy
+    KaraokeFinalise's cwd-scanning input discovery.
+    """
+    job_manager.set_stage(job_id, "finalizing")
+
+    want_mp4 = output_format in ("mp4", "both")
+    want_cdg = output_format in ("cdg", "both")
+
+    if want_mp4:
+        finalize_jobs = [("with_vocals", audio_filepath)]
+        if backing_vocals_audio:
+            finalize_jobs.append(("backing_vocals", backing_vocals_audio))
+        if clean_instrumental:
+            finalize_jobs.append(("no_vocals", clean_instrumental))
+        # CDG piggybacks on whichever mp4 variant would be picked by
+        # default (same preference order as the old select_instrumental()
+        # helper) - avoids a fully redundant 4th KaraokeFinalise run (each
+        # one re-encodes video regardless of whether CDG is requested) just
+        # to get the CDG zip when "both" was requested.
+        if backing_vocals_audio:
+            cdg_variant_key = "backing_vocals"
+        elif clean_instrumental:
+            cdg_variant_key = "no_vocals"
+        else:
+            cdg_variant_key = "with_vocals"
+    else:
+        # CDG-only: still exactly one KaraokeFinalise run (it always encodes
+        # video internally regardless of enable_cdg - confirmed by reading
+        # karaoke_finalise.py, no way to skip that step), video output from
+        # it just isn't exposed since it wasn't asked for.
+        selected_instrumental = backing_vocals_audio or clean_instrumental or audio_filepath
+        finalize_jobs = [("cdg_only", selected_instrumental)]
+        cdg_variant_key = "cdg_only"
+
+    outputs: Dict[str, str] = {}
+    # (Karaoke).lrc is only strictly required by KaraokeFinalise for the CDG
+    # variant (enable_cdg=True reads it for timing) - included unconditionally
+    # anyway, harmless to have present for the others too.
+    shared_suffixes = ["(With Vocals).mkv", "(Title).mov", "(Title).jpg", "(End).mov", "(End).jpg", "(Karaoke).lrc"]
+
+    for variant_key, variant_audio in finalize_jobs:
+        variant_dir = os.path.join(cache_job_dir, variant_key)
+        os.makedirs(variant_dir, exist_ok=True)
+        for suffix in shared_suffixes:
+            src = os.path.join(cache_job_dir, f"{base_name} {suffix}")
+            dst = os.path.join(variant_dir, f"{base_name} {suffix}")
+            if os.path.exists(src) and not os.path.exists(dst):
+                os.link(src, dst)
+
+        is_cdg_variant = want_cdg and variant_key == cdg_variant_key
+        finalize_result = finalize(
+            logger=logger,
+            track_output_dir=variant_dir,
+            selected_instrumental_file=variant_audio,
+            enable_cdg=is_cdg_variant,
+            cdg_styles=styles.get("cdg") if is_cdg_variant else None,
+        )
+
+        if want_mp4 and variant_key != "cdg_only":
+            video_name = finalize_result.get("final_video_lossy") or finalize_result.get("final_video")
+            if video_name:
+                outputs[f"video_{variant_key}"] = os.path.join(variant_dir, video_name)
+            # KaraokeFinalise always encodes a 720p variant alongside the 4K
+            # ones as part of the same run - exposing it costs nothing
+            # extra, just a smaller download for quick previews.
+            video_720p_name = finalize_result.get("final_video_720p")
+            if video_720p_name:
+                outputs[f"video_{variant_key}_720p"] = os.path.join(variant_dir, video_720p_name)
+
+        if is_cdg_variant and finalize_result.get("final_karaoke_cdg_zip"):
+            outputs["cdg_zip"] = os.path.join(variant_dir, finalize_result["final_karaoke_cdg_zip"])
+
+    # Same three tracks, as instant audio-only downloads too (no extra
+    # encode cost - these already exist from the separation step). Served
+    # straight from cache, not copied into final_output_dir below - source
+    # material, not "the karaoke bits" that directory is meant to hold.
+    outputs["audio_with_vocals"] = audio_filepath
+    if backing_vocals_audio:
+        outputs["audio_with_backing_vocals"] = backing_vocals_audio
+    if clean_instrumental:
+        outputs["audio_no_vocals"] = clean_instrumental
+
+    # Copy just the finished karaoke deliverables (+ the corrected lyrics
+    # text, explicit user request) into the human-named, Drive-facing
+    # directory - not the dozens of working files that stay in
+    # cache_job_dir. Every variant's KaraokeFinalise run derives the same
+    # output filename from the same base_name (they don't know about each
+    # other), so copying them into one shared directory as-is would
+    # silently overwrite each other - disambiguated with a label suffix.
+    variant_labels = {
+        "video_with_vocals": "With Vocals",
+        "video_with_vocals_720p": "With Vocals 720p",
+        "video_backing_vocals": "Backing Vocals Only",
+        "video_backing_vocals_720p": "Backing Vocals Only 720p",
+        "video_no_vocals": "No Vocals",
+        "video_no_vocals_720p": "No Vocals 720p",
+        "cdg_zip": "CDG",
+    }
+    karaoke_output_keys = [k for k in outputs if k.startswith("video_") or k == "cdg_zip"]
+    for key in karaoke_output_keys:
+        ext = os.path.splitext(outputs[key])[1]
+        dst = os.path.join(final_output_dir, f"{base_name} ({variant_labels[key]}){ext}")
+        # cache_dir and output_dir are separate bind mounts (different
+        # filesystems) - a real copy, not a hardlink like the shared-input
+        # trick above. Overwrites on reprocess, which is the point.
+        shutil.copy2(outputs[key], dst)
+        outputs[key] = dst
+
+    lyrics_src = os.path.join(cache_job_dir, f"{base_name} (Lyrics Corrected).txt")
+    if os.path.isfile(lyrics_src):
+        shutil.copy2(lyrics_src, os.path.join(final_output_dir, f"{base_name} (Lyrics Corrected).txt"))
+
+    return outputs
+
+
+def run_pipeline(
+    job_id: str,
+    settings: Settings,
+    job_manager: JobManager,
+    audio_filepath: Optional[str],
+    youtube_url: Optional[str],
+    artist: str,
+    title: str,
+    lyrics_text: str,
+    output_format: str,
+    enable_review: bool = False,
+    start_image_path: Optional[str] = None,
+    lyrics_background_image_path: Optional[str] = None,
+    end_image_path: Optional[str] = None,
+) -> Dict[str, str]:
+    """Runs one job end to end: transcription/timing, audio separation into
+    the three croonify-style tracks (with vocals / with backing vocals / no
+    vocals), title/end screens, and final video+CDG muxing.
+
+    Lyrics come only from the user-pasted text (UserInputProvider), not from
+    Genius/Spotify/etc lookups - matches the croonify.com-style "paste your
+    own lyrics" flow. See CLAUDE.md for the full trace of how this pipeline
+    was assembled from karaoke-gen's real (vs. broken) library APIs.
+
+    Exactly one of audio_filepath/youtube_url is set - enforced in
+    app/api/routes.py. When it's a URL, the download happens here (not in
+    the route handler) so it runs on the background job worker rather than
+    blocking the HTTP request.
+    """
+    base_name = f"{sanitize_filename(artist)} - {sanitize_filename(title)}"
+
+    # Working/intermediate files (transcription artifacts, separated stems,
+    # title/end screens, per-variant KaraokeFinalise scratch dirs, lossless
+    # masters we don't expose, job_meta.json) live under cache_dir, named
+    # the same as the eventual output directory - explicit user request,
+    # 2026-08-15 - so cache and output correlate 1:1 and a "reprocess" tab
+    # can find everything needed by name. Resolved once, upfront, checking
+    # for collisions against both the cache and output roots, and reused
+    # for the output directory later - not two independent collision checks
+    # that could disagree.
+    jobs_cache_root = os.path.join(settings.cache_dir, "jobs")
+    os.makedirs(jobs_cache_root, exist_ok=True)
+    resolved_name = _resolve_unique_dir_name(base_name, jobs_cache_root, settings.output_dir)
+    cache_job_dir = os.path.join(jobs_cache_root, resolved_name)
+    os.makedirs(cache_job_dir)
+
+    audio_filepath = _consolidate_inputs_into_cache_dir(
+        cache_job_dir, job_id, settings, audio_filepath, youtube_url, job_manager
+    )
+
+    # Per-job styles: start with the shared defaults, override with any
+    # custom images the user uploaded for this job (explicit user request,
+    # 2026-08-15 - "so I can make it stand out"). karaoke-gen already
+    # supports all three (intro.existing_image, karaoke.background_image,
+    # end.existing_image are read directly by VideoGenerator/video.py) -
+    # nothing to add there, just needed a per-job styles file instead of the
+    # one shared settings.styles_json, since different jobs may want
+    # different images. Written to cache_job_dir, not the Drive-facing
+    # output dir - it's a working file, not a deliverable.
+    with open(settings.styles_json) as f:
+        styles = json.load(f)
+    if start_image_path:
+        styles["intro"]["existing_image"] = _normalize_image_to_png(start_image_path, cache_job_dir, "start_image")
+    if lyrics_background_image_path:
+        styles["karaoke"]["background_image"] = _normalize_image_to_png(
+            lyrics_background_image_path, cache_job_dir, "lyrics_background_image"
+        )
+    if end_image_path:
+        styles["end"]["existing_image"] = _normalize_image_to_png(end_image_path, cache_job_dir, "end_image")
+    job_styles_json = os.path.join(cache_job_dir, "styles.json")
+    with open(job_styles_json, "w") as f:
+        json.dump(styles, f)
+
+    # Every upload_dir/<job_id>/ file (audio, moved earlier; any of the
+    # three images, normalized just above) has now actually been consumed -
+    # safe to clean up. upload_dir is purely transient staging; nothing
+    # after this point should read from it again.
+    job_upload_dir = os.path.join(settings.upload_dir, job_id)
+    if os.path.isdir(job_upload_dir):
+        shutil.rmtree(job_upload_dir, ignore_errors=True)
+
+    _write_job_meta(
+        cache_job_dir,
+        artist=artist,
+        title=title,
+        base_name=base_name,
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    # --- 1. Lyrics timing: transcription + correction against pasted lyrics ---
+    output_config = OutputConfig(
+        output_styles_json=job_styles_json,
+        output_dir=cache_job_dir,
+        cache_dir=settings.cache_dir,
+        fetch_lyrics=True,
+        run_transcription=True,
+        run_correction=True,
+        enable_review=False,
+        generate_plain_text=True,
+        generate_lrc=True,
+        generate_cdg=False,  # CDG is produced by KaraokeFinalise below, not here
+        render_video=True,   # Produces the "(With Vocals)" reference video KaraokeFinalise needs
+        add_countdown=False,
+        # VideoGenerator's title/end screens are hardcoded to 4K (3840x2160,
+        # see app/core/screens.py) - the karaoke video must match or
+        # KaraokeFinalise's final ffmpeg concat fails ("Reinit context" /
+        # exit 234, confirmed by running it: the default here is "360p").
+        video_resolution="4k",
+    )
+    transcriber_config = TranscriberConfig(
+        enable_local_whisper=True,
+        local_whisper_model_size=settings.whisper_model_size,
+        local_whisper_device=os.getenv("WHISPER_DEVICE"),
+    )
+    lyrics_providers = {
+        "user_input": UserInputProvider(
+            lyrics_text=lyrics_text,
+            source_name="user_input",
+            metadata={"title": title, "artist": artist},
+        )
+    }
+    # None until the custom SYCL BaseTranscriber wrapper exists (app/transcribers/) -
+    # falls back to LyricsTranscriber's own default (local CPU whisper) until then.
+    transcribers = build_transcribers(settings)
+
+    job_manager.set_stage(job_id, "transcribing")
+    controller = LyricsTranscriber(
+        audio_filepath=audio_filepath,
+        artist=artist,
+        title=title,
+        transcriber_config=transcriber_config,
+        lyrics_config=LyricsConfig(),
+        output_config=output_config,
+        lyrics_providers=lyrics_providers,
+        transcribers=transcribers,
+        # Explicit user request, 2026-08-15: "the lyrics file or typed lyrics
+        # should be the source of truth" - karaoke-gen's own LyricsCorrector
+        # builds final output from the transcription, only patching in
+        # reference words it can confidently match; anything transcribed
+        # that doesn't match (including whisper mishearing an instrumental
+        # section as vocals) survives untouched into the final lyrics. This
+        # builds output from the reference text instead, using the same
+        # anchor-matching machinery only for timing. See
+        # app/core/reference_first_corrector.py for the full rationale.
+        corrector=ReferenceFirstCorrector(
+            cache_dir=settings.cache_dir, logger=logging.getLogger("sinnamon_karaoke.correction")
+        ),
+    )
+    # The `corrector=` kwarg above is NOT enough on its own - controller.py's
+    # correct_lyrics() ignores self.corrector and always builds its own
+    # internal LyricsCorrector for the real correction call (confirmed by
+    # reading that method directly). This override actually makes the
+    # injected ReferenceFirstCorrector run. See
+    # app/core/reference_first_corrector.py:build_correct_lyrics_override.
+    controller.correct_lyrics = build_correct_lyrics_override(controller)
+
+    # Lyric/timing review is optional per job, not a mandatory gate - only
+    # attach our review flow when requested. If not, leave _run_review() as
+    # the library's original method: process() always calls it once
+    # transcription_corrected exists, but that method itself no-ops (besides a
+    # countdown step we don't use, add_countdown=False) when
+    # output_config.enable_review is False, which is our default here.
+    if enable_review:
+        # Replace with our own web-app-compatible review flow - see
+        # app/core/review.py for why the library's own version
+        # (webbrowser.open + hardcoded local port) can't be used directly.
+        controller._run_review = build_review_hook(controller, job_manager, job_id, review_proxy)
+
+    result = controller.process()
+
+    if not result.video_filepath:
+        raise RuntimeError("Transcription did not produce a (With Vocals) reference video - cannot finalize")
+
+    # KaraokeFinalise finds its inputs by scanning its cwd for files ending in
+    # these exact suffixes - copy our outputs to those names if they differ.
+    with_vocals_path = os.path.join(cache_job_dir, f"{base_name} (With Vocals).mkv")
+    if os.path.abspath(result.video_filepath) != os.path.abspath(with_vocals_path):
+        shutil.copy2(result.video_filepath, with_vocals_path)
+
+    # --- 2. Audio separation: the three croonify-style tracks ---
+    job_manager.set_stage(job_id, "separating audio")
+    separation = separate_audio(
+        logger=controller.logger,
+        cache_dir=settings.cache_dir,
+        audio_filepath=audio_filepath,
+        base_name=base_name,
+        track_output_dir=cache_job_dir,
+    )
+    combined = separation.get("combined_instrumentals", {})
+    backing_vocals_audio = next(iter(combined.values())) if combined else None
+    clean_instrumental = separation.get("clean_instrumental", {}).get("instrumental")
+    if not backing_vocals_audio and not clean_instrumental:
+        raise RuntimeError("Audio separation did not produce an instrumental track")
+
+    _write_job_meta(
+        cache_job_dir,
+        audio_filepath=audio_filepath,
+        backing_vocals_audio=backing_vocals_audio,
+        clean_instrumental=clean_instrumental,
+    )
+
+    # --- 3. Title/end screens (required by KaraokeFinalise's video path) ---
+    job_manager.set_stage(job_id, "generating title/end screens")
+    generate_title_and_end_screens(
+        logger=controller.logger,
+        styles=styles,
+        artist=artist,
+        title=title,
+        base_name=base_name,
+        track_output_dir=cache_job_dir,
+    )
+
+    # --- 4/5. Finalize + copy deliverables to the Drive-facing output dir ---
+    final_output_dir = os.path.join(settings.output_dir, resolved_name)
+    os.makedirs(final_output_dir)
+    outputs = _finalize_and_export(
+        job_id=job_id,
+        job_manager=job_manager,
+        cache_job_dir=cache_job_dir,
+        final_output_dir=final_output_dir,
+        base_name=base_name,
+        styles=styles,
+        audio_filepath=audio_filepath,
+        backing_vocals_audio=backing_vocals_audio,
+        clean_instrumental=clean_instrumental,
+        output_format=output_format,
+    )
+
+    _write_job_meta(cache_job_dir, output_format=output_format)
+
+    return outputs
+
+
+def reprocess_job(
+    job_id: str,
+    settings: Settings,
+    job_manager: JobManager,
+    cache_job_name: str,
+    output_format: str,
+    start_image_path: Optional[str] = None,
+    end_image_path: Optional[str] = None,
+) -> Dict[str, str]:
+    """Re-runs title/end screens + finalize/export only, reusing a previous
+    job's cached audio, separation, transcription, and lyrics-overlay video.
+
+    Explicit user request (2026-08-15): avoid redoing the expensive steps
+    (whisper transcription, audio separation) just to tweak start/end
+    images or generate an additional output_format. Does NOT support
+    changing the lyrics background image - that's baked into the cached
+    "(With Vocals)" video during the original run's transcription/render
+    step, which this does not repeat; changing it requires a genuinely new
+    job.
+    """
+    cache_job_dir = os.path.join(settings.cache_dir, "jobs", cache_job_name)
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    if not os.path.isfile(meta_path):
+        raise RuntimeError(f"No reprocessable job found named '{cache_job_name}' (missing {JOB_META_FILENAME})")
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    artist, title, base_name = meta["artist"], meta["title"], meta["base_name"]
+    audio_filepath = meta["audio_filepath"]
+    backing_vocals_audio = meta.get("backing_vocals_audio")
+    clean_instrumental = meta.get("clean_instrumental")
+
+    styles_path = os.path.join(cache_job_dir, "styles.json")
+    with open(styles_path) as f:
+        styles = json.load(f)
+    if start_image_path:
+        styles["intro"]["existing_image"] = _normalize_image_to_png(start_image_path, cache_job_dir, "start_image")
+    if end_image_path:
+        styles["end"]["existing_image"] = _normalize_image_to_png(end_image_path, cache_job_dir, "end_image")
+    with open(styles_path, "w") as f:
+        json.dump(styles, f)
+
+    if start_image_path or end_image_path:
+        job_upload_dir = os.path.join(settings.upload_dir, job_id)
+        if os.path.isdir(job_upload_dir):
+            shutil.rmtree(job_upload_dir, ignore_errors=True)
+
+    job_manager.set_stage(job_id, "generating title/end screens")
+    generate_title_and_end_screens(
+        logger=logger,
+        styles=styles,
+        artist=artist,
+        title=title,
+        base_name=base_name,
+        track_output_dir=cache_job_dir,
+    )
+
+    final_output_dir = os.path.join(settings.output_dir, cache_job_name)
+    os.makedirs(final_output_dir, exist_ok=True)  # reprocessing reuses/overwrites the original run's output dir
+    outputs = _finalize_and_export(
+        job_id=job_id,
+        job_manager=job_manager,
+        cache_job_dir=cache_job_dir,
+        final_output_dir=final_output_dir,
+        base_name=base_name,
+        styles=styles,
+        audio_filepath=audio_filepath,
+        backing_vocals_audio=backing_vocals_audio,
+        clean_instrumental=clean_instrumental,
+        output_format=output_format,
+    )
+
+    _write_job_meta(
+        cache_job_dir,
+        output_format=output_format,
+        reprocessed_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    return outputs
+
+
+def realign_job(
+    job_id: str,
+    settings: Settings,
+    job_manager: JobManager,
+    cache_job_name: str,
+    offset_seconds: float,
+    output_format: str,
+) -> Dict[str, str]:
+    """Shifts the cached lyric timing by a fixed offset and regenerates the
+    lyrics-overlay video + finalized deliverables - explicit user request,
+    2026-08-15: whisper's alignment sometimes has the very start of the
+    lyrics land slightly before the vocals actually begin, even when the
+    rest of the song stays well-aligned. This fixes exactly that without
+    touching transcription (the words/text are already correct) or
+    separation (audio, unaffected by timing).
+
+    offset_seconds is the *total* offset from the original, never-shifted
+    timing, not a delta from wherever it currently sits - repeated calls
+    (nudge, listen, nudge again) always shift from a preserved pristine copy
+    of the original .ass rather than compounding floating-point drift onto
+    an already-shifted file, and offset_seconds=0 cleanly resets to the
+    original.
+
+    A uniform shift is correct here specifically because ASS \\k/\\kf
+    karaoke-highlight values are durations relative to each line's own
+    Start time, not absolute timestamps (see app/core/ass_timing.py) - only
+    the Dialogue lines' Start/End move, nothing inside the text needs
+    touching.
+    """
+    cache_job_dir = os.path.join(settings.cache_dir, "jobs", cache_job_name)
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    if not os.path.isfile(meta_path):
+        raise RuntimeError(f"No realignable job found named '{cache_job_name}' (missing {JOB_META_FILENAME})")
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    base_name = meta["base_name"]
+    ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke).ass")
+    original_ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke) (Original).ass")
+    if not os.path.isfile(ass_path):
+        raise RuntimeError(f"No cached lyric timing found for '{cache_job_name}' - cannot realign")
+    if not os.path.isfile(original_ass_path):
+        shutil.copy2(ass_path, original_ass_path)
+
+    job_manager.set_stage(job_id, "shifting lyric timing")
+    shift_ass_file(original_ass_path, ass_path, offset_seconds)
+
+    outputs = _regenerate_lyrics_video_and_export(
+        job_id=job_id,
+        settings=settings,
+        job_manager=job_manager,
+        cache_job_name=cache_job_name,
+        output_format=output_format,
+    )
+
+    _write_job_meta(
+        cache_job_dir,
+        offset_seconds=offset_seconds,
+        realigned_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    return outputs
+
+
+def _regenerate_lyrics_video_and_export(
+    job_id: str,
+    settings: Settings,
+    job_manager: JobManager,
+    cache_job_name: str,
+    output_format: str,
+) -> Dict[str, str]:
+    """Re-renders the lyrics-overlay video from whatever the working
+    (Karaoke).ass currently contains, then finalizes/exports - the shared
+    tail used by both realign_job() (after a uniform shift) and
+    regenerate_job() (after one or more per-line edit_line_timing() calls).
+    Does not touch transcription, separation, or title/end screens.
+    """
+    cache_job_dir = os.path.join(settings.cache_dir, "jobs", cache_job_name)
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    base_name = meta["base_name"]
+    audio_filepath = meta["audio_filepath"]
+    backing_vocals_audio = meta.get("backing_vocals_audio")
+    clean_instrumental = meta.get("clean_instrumental")
+    ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke).ass")
+
+    with open(os.path.join(cache_job_dir, "styles.json")) as f:
+        styles = json.load(f)
+
+    job_manager.set_stage(job_id, "re-rendering lyrics video")
+    video_gen = VideoGenerator(
+        output_dir=cache_job_dir,
+        cache_dir=settings.cache_dir,
+        video_resolution=(3840, 2160),
+        styles=styles,
+        logger=logger,
+    )
+    # Writes directly to cache_job_dir/"{base_name} (With Vocals).mkv" - same
+    # path _finalize_and_export()'s variant loop expects. Existing hardlinks
+    # to the *old* content in each variant subdir won't pick up this new
+    # content on their own (a hardlink follows the inode; whether writing
+    # "in place" reuses it isn't something to rely on) - remove them so
+    # fresh links get created below.
+    video_gen.generate_video(ass_path=ass_path, audio_path=audio_filepath, output_prefix=base_name)
+    for variant_key in ("with_vocals", "backing_vocals", "no_vocals", "cdg_only"):
+        stale = os.path.join(cache_job_dir, variant_key, f"{base_name} (With Vocals).mkv")
+        if os.path.isfile(stale):
+            os.remove(stale)
+
+    final_output_dir = os.path.join(settings.output_dir, cache_job_name)
+    os.makedirs(final_output_dir, exist_ok=True)
+    outputs = _finalize_and_export(
+        job_id=job_id,
+        job_manager=job_manager,
+        cache_job_dir=cache_job_dir,
+        final_output_dir=final_output_dir,
+        base_name=base_name,
+        styles=styles,
+        audio_filepath=audio_filepath,
+        backing_vocals_audio=backing_vocals_audio,
+        clean_instrumental=clean_instrumental,
+        output_format=output_format,
+    )
+
+    _write_job_meta(cache_job_dir, output_format=output_format)
+
+    return outputs
+
+
+def edit_line_timing(
+    cache_job_name: str, settings: Settings, line_index: int, new_start: float, new_end: float
+) -> None:
+    """Rescales one lyric line's timing in the cached working .ass file -
+    the per-line waveform editor's save action. Fast/synchronous, no video
+    regeneration (that's the separate explicit regenerate_job() step, so
+    multiple line edits can accumulate before re-rendering).
+    """
+    cache_job_dir = os.path.join(settings.cache_dir, "jobs", cache_job_name)
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    if not os.path.isfile(meta_path):
+        raise RuntimeError(f"No editable job found named '{cache_job_name}' (missing {JOB_META_FILENAME})")
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    base_name = meta["base_name"]
+    ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke).ass")
+    original_ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke) (Original).ass")
+    if not os.path.isfile(ass_path):
+        raise RuntimeError(f"No cached lyric timing found for '{cache_job_name}' - cannot edit")
+    if not os.path.isfile(original_ass_path):
+        shutil.copy2(ass_path, original_ass_path)
+
+    rescale_line(ass_path, ass_path, line_index, new_start, new_end)
+
+
+def edit_word_timing(cache_job_name: str, settings: Settings, line_index: int, boundaries: List[float]) -> None:
+    """Saves explicit per-word boundaries (absolute seconds, length =
+    word-count + 1) for one line - the fix for trailing words whose \\k
+    highlight duration gets stretched out past when the vocals actually
+    stop (explicit user request, 2026-08-16, after the per-line rescale
+    tool above turned out to still exhibit that: proportional rescaling
+    keeps every word's *relative* share of the line, it doesn't let a
+    single trailing word end early). boundaries[0] must equal the line's
+    own Start (word 0 always starts there). See
+    app/core/ass_timing.py:set_line_word_boundaries for why the last
+    boundary is allowed to fall short of the line's End.
+    """
+    cache_job_dir = os.path.join(settings.cache_dir, "jobs", cache_job_name)
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    if not os.path.isfile(meta_path):
+        raise RuntimeError(f"No editable job found named '{cache_job_name}' (missing {JOB_META_FILENAME})")
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    base_name = meta["base_name"]
+    ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke).ass")
+    original_ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke) (Original).ass")
+    if not os.path.isfile(ass_path):
+        raise RuntimeError(f"No cached lyric timing found for '{cache_job_name}' - cannot edit")
+    if not os.path.isfile(original_ass_path):
+        shutil.copy2(ass_path, original_ass_path)
+
+    lines = parse_ass_lines(ass_path)
+    if line_index < 0 or line_index >= len(lines):
+        raise RuntimeError(f"No line at index {line_index}")
+    line_start = lines[line_index]["start"]
+    boundaries_cs = [round((b - line_start) * 100) for b in boundaries]
+
+    set_line_word_boundaries(ass_path, ass_path, line_index, boundaries_cs)
+
+
+def regenerate_job(
+    job_id: str, settings: Settings, job_manager: JobManager, cache_job_name: str, output_format: str
+) -> Dict[str, str]:
+    """Re-renders video/CDG from whatever the working .ass currently
+    contains, after one or more edit_line_timing() calls. Does not shift or
+    rescale anything itself - see _regenerate_lyrics_video_and_export().
+    """
+    cache_job_dir = os.path.join(settings.cache_dir, "jobs", cache_job_name)
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    if not os.path.isfile(meta_path):
+        raise RuntimeError(f"No regenerable job found named '{cache_job_name}' (missing {JOB_META_FILENAME})")
+
+    return _regenerate_lyrics_video_and_export(
+        job_id=job_id,
+        settings=settings,
+        job_manager=job_manager,
+        cache_job_name=cache_job_name,
+        output_format=output_format,
+    )

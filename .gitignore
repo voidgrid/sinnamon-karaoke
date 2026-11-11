@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.claude/
+
+# Built by the Tailwind CLI at Docker build time (app/static/tailwind.src.css
+# is the source of truth) - not hand-authored, don't commit the output.
+app/static/styles.css
+reference/

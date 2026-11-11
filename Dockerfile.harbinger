@@ -1,0 +1,123 @@
+# Harbinger variant: Intel Arc B580 (SYCL). See Dockerfile.idoru for the
+# NVIDIA/CUDA variant - the two are separate images with unrelated base images
+# and GPU runtimes, not one Dockerfile with a build ARG (see CLAUDE.md "Dual-host
+# transcriber backend"). Single-container image: FastAPI web app + karaoke-gen
+# pipeline (audio-separator, LLM correction client) + SYCL whisper.cpp binary +
+# Intel GPU driver packages. Explicit design decision (see CLAUDE.md "Web app
+# architecture") - one image, one `docker run`, no multi-service coordination.
+ARG ONEAPI_VERSION=2025.3.3-0-devel-ubuntu24.04
+ARG WHISPER_CPP_REF=v1.9.1
+
+# --- Stage 1: build whisper.cpp with SYCL support (same as whisper-sycl/Dockerfile) ---
+FROM intel/deep-learning-essentials:${ONEAPI_VERSION} AS whisper-build
+WORKDIR /app
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential cmake git ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+ARG WHISPER_CPP_REF
+RUN git clone --depth 1 --branch ${WHISPER_CPP_REF} https://github.com/ggml-org/whisper.cpp.git .
+
+ARG GGML_SYCL_F16=OFF
+RUN if [ "${GGML_SYCL_F16}" = "ON" ]; then OPT_SYCL_F16="-DGGML_SYCL_F16=ON"; else OPT_SYCL_F16=""; fi && \
+    cmake -B build -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release ${OPT_SYCL_F16} && \
+    cmake --build build --config Release -j"$(nproc)"
+
+# --- Stage 2: runtime - oneAPI + GPU drivers + Python app ---
+FROM intel/deep-learning-essentials:${ONEAPI_VERSION} AS runtime
+WORKDIR /app
+
+# Kobuk-team PPA: Battlemage (Arc B580) GPU compute driver packages.
+# Package names verified against the PPA's published binaries for Ubuntu
+# noble/amd64 (intel-opencl-icd, libze-intel-gpu1) - see whisper-sycl/Dockerfile.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        python3 python3-venv python3-dev build-essential ffmpeg fonts-dejavu-core \
+        software-properties-common gpg-agent curl unzip && \
+    add-apt-repository -y ppa:kobuk-team/intel-graphics && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends intel-opencl-icd libze-intel-gpu1 && \
+    apt-get purge -y software-properties-common gpg-agent && \
+    apt-get autoremove -y && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=whisper-build /app/build /opt/whisper-sycl/build
+ENV PATH=/opt/whisper-sycl/build/bin:$PATH
+ENV LD_LIBRARY_PATH=/opt/whisper-sycl/build/bin:$LD_LIBRARY_PATH
+
+# Ubuntu 24.04's system Python is externally-managed (PEP 668) - use a venv
+# rather than --break-system-packages, so apt's own python tooling is untouched.
+RUN python3 -m venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+
+# deno: JS runtime yt-dlp needs to solve YouTube's signature/n-challenges
+# (app/core/youtube.py) - without it, yt-dlp falls back to a less reliable
+# client-impersonation extraction path that 403s far more often. Confirmed
+# by direct testing, not assumed (see CLAUDE.md "YouTube audio download
+# reliability"). The actual challenge-solver script is fetched from GitHub
+# and cached on first real use at runtime, not baked in here - unlike
+# spacy/nltk below, it needs a specific yt-dlp/deno invocation to populate
+# the cache, and pinning it to a fixed sample video at build time seemed more
+# fragile than a one-time ~KB fetch on first real job.
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/opt/deno sh
+ENV PATH=/opt/deno/bin:$PATH
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# karaoke-gen's lyrics correction pipeline needs these at runtime for syllable
+# counting (spacy) and pronunciation lookup (nltk's cmudict) - not pip
+# dependencies, so not pulled in by requirements.txt. Bake in at build time
+# rather than lazy-downloading on first request (self-hosted, no guaranteed
+# internet access at runtime).
+RUN python -m spacy download en_core_web_sm && \
+    python -m nltk.downloader cmudict
+
+COPY app/ app/
+
+# Tailwind CSS, compiled at build time from app/static/tailwind.src.css into
+# app/static/styles.css - standalone CLI binary, not npm/Node (matches this
+# project's "no Node in the image" decision, CLAUDE.md "Web app
+# architecture"). Also avoids the Tailwind Play CDN <script> tag entirely -
+# that does JIT compilation in the browser on every page load and Tailwind's
+# own docs say it's not meant for production; a compiled static stylesheet
+# is both more correct and doesn't depend on the browser being able to reach
+# a CDN at all (the user's LAN blocks some CDN domains via AdGuard).
+# Binary removed after use - a build tool, not a runtime dependency.
+RUN curl -sLo /tmp/tailwindcss https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.3/tailwindcss-linux-x64 && \
+    chmod +x /tmp/tailwindcss && \
+    /tmp/tailwindcss -i app/static/tailwind.src.css -o app/static/styles.css --minify && \
+    rm /tmp/tailwindcss
+
+ENV OUTPUT_DIR=/data/output \
+    CACHE_DIR=/data/cache \
+    UPLOAD_DIR=/data/uploads
+RUN mkdir -p /data/output /data/cache /data/uploads
+
+# Run as UID/GID 1000, not root - explicit user request (2026-08-15): this
+# is the user's own account on both Harbinger and Idoru, so files this
+# container writes into bind-mounted host directories (/data/karaoke,
+# cache, uploads) come out owned by them, not root - no sudo needed to
+# manage/delete job output afterward (root-owned leftovers from before this
+# change were the concrete problem that prompted it). Both this image's base
+# (intel/deep-learning-essentials) and Dockerfile.idoru's (ubuntu:24.04)
+# already ship a preexisting "ubuntu" user at exactly uid/gid 1000 - reusing
+# it rather than creating a second, confirmed by checking both base images
+# directly before assuming. /dev/dri GPU access for this user comes from
+# docker-compose's group_add (host video/render GIDs) at container start,
+# unrelated to this USER directive - unaffected either way.
+# /app (WORKDIR) also needs to be writable, not just /data/* - audio-separator
+# writes an intermediate output file to a relative (cwd-based) path during
+# separation, not the track_output_dir we pass it - confirmed by a real
+# "[Errno 2] No such file or directory" failure with /app root-owned.
+RUN chown -R 1000:1000 /app /data/output /data/cache /data/uploads /opt/whisper-sycl
+USER 1000:1000
+ENV HOME=/home/ubuntu
+
+# 8001: the lyric-review UI (karaoke-gen's bundled Next.js frontend) - runs as
+# a genuinely separate server, not a path-prefixed mount, because its static
+# export has no basePath and 404s its own assets under a prefix (see
+# app/main.py). Only reachable while a job is actually awaiting review.
+EXPOSE 8000 8001
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

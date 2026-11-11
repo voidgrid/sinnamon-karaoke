@@ -1,0 +1,25 @@
+fastapi>=0.115
+uvicorn[standard]>=0.32
+python-multipart>=0.0.9
+karaoke-gen[local-whisper]==0.192.1
+# audio_separator/uvr_lib_v5/spec_utils.py imports audioread directly, but
+# audio-separator never declares it as a dependency - it only worked
+# previously by riding along with an older librosa that pulled it in
+# transitively. librosa 1.x dropped that dependency, breaking this import on
+# any environment that resolves a newer librosa (confirmed on Dockerfile.idoru,
+# Python 3.12/Ubuntu 24.04 -> librosa 1.0.0). Pin explicitly rather than rely
+# on another package's transitive dependency again.
+audioread>=3.0
+# audio_separator/common_separator.py calls librosa.get_duration(filename=...)
+# - the `filename` kwarg was renamed/removed in librosa 1.0 (confirmed by a
+# real TypeError on Dockerfile.idoru's build, which resolved librosa 1.0.0;
+# Dockerfile.harbinger's Python 3.11 resolution happened to land on the
+# older, compatible 0.11.0 - working there by luck, not by any actual pin).
+# Nothing in the dependency chain declares this constraint, so pin it here.
+librosa<1.0
+# app/core/lyrics_fetch.py imports these directly (URL-to-lyrics-text
+# extraction) - both were already present as transitive deps of something in
+# karaoke-gen's chain, but pinning explicitly now that our own code depends
+# on them too, rather than repeating the audioread/librosa mistake above.
+beautifulsoup4>=4.12
+httpx>=0.27
