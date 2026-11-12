@@ -1,3 +1,6 @@
+# `pre-commit install` sets up both hooks; hooks without stages run at commit only.
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
 repos:
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1
@@ -5,6 +8,16 @@ repos:
       - id: gitleaks-system  # uses the installed gitleaks (Fedora package)
         pass_filenames: false  # upstream gitleaks-system omits this; filenames make gitleaks exit with usage
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.4
+    rev: v0.17.4  # keep in step with the ruff image in scripts/lint.sh
     hooks:
       - id: ruff-check  # lint and PEP 8 checks, configured in ruff.toml
+  - repo: local
+    hooks:
+      # Whole history before every push; the commit hook above only sees staged changes.
+      - id: gitleaks-history
+        name: gitleaks (history)
+        entry: gitleaks git --redact --verbose .
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
