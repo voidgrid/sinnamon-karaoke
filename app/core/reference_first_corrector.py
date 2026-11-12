@@ -1,3 +1,4 @@
+import bisect
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -62,6 +63,53 @@ def _interpolate_missing_times(
             )
 
     return result
+
+
+def _drop_out_of_order_times(
+    ordered_word_ids: List[str], timing: Dict[str, Tuple[float, float]]
+) -> Tuple[Dict[str, Tuple[float, float]], int]:
+    """Keeps only the matched words whose times run forwards, and returns
+    them with the number dropped.
+
+    The pasted lyrics are in the order they are sung, so a later word can
+    never start before an earlier one. A match that breaks that is a wrong
+    match: a repeated line tied to the wrong repeat, or to something Whisper
+    invented (a real song, 2026-11-12: Whisper added one chorus line at the
+    very end of the track, the first chorus was tied to it, and karaoke-gen
+    then treated the 133 seconds before it as an instrumental and dropped
+    every line in between).
+
+    The words kept are the largest set that is in non-decreasing start
+    order (longest non-decreasing subsequence), so one stray run of words is
+    discarded rather than everything after it. Dropped words are timed by
+    interpolation between their neighbours, like any other unmatched word.
+    """
+    matched = [wid for wid in ordered_word_ids if wid in timing]
+    if len(matched) < 2:
+        return dict(timing), 0
+
+    starts = [timing[wid][0] for wid in matched]
+    tails: List[float] = []  # tails[k]: smallest last start of a kept run of length k + 1
+    tail_index: List[int] = []  # position in `matched` of that last word
+    previous: List[int] = [-1] * len(matched)
+    for i, start in enumerate(starts):
+        k = bisect.bisect_right(tails, start)
+        previous[i] = tail_index[k - 1] if k > 0 else -1
+        if k == len(tails):
+            tails.append(start)
+            tail_index.append(i)
+        else:
+            tails[k] = start
+            tail_index[k] = i
+
+    keep = set()
+    i = tail_index[-1]
+    while i != -1:
+        keep.add(i)
+        i = previous[i]
+
+    kept = {wid: timing[wid] for n, wid in enumerate(matched) if n in keep}
+    return kept, len(matched) - len(kept)
 
 
 class ReferenceFirstCorrector:
@@ -141,6 +189,12 @@ class ReferenceFirstCorrector:
                     timing[ref_id] = (tw.start_time, tw.end_time)
 
         ordered_ref_word_ids = [w.id for seg in ref_data.segments for w in seg.words]
+        timing, out_of_order = _drop_out_of_order_times(ordered_ref_word_ids, timing)
+        if out_of_order:
+            self.logger.warning(
+                f"ReferenceFirstCorrector: {out_of_order} matched words were out of time order "
+                "(wrong repeat, or words Whisper invented) and will be timed by interpolation instead."
+            )
         anchored_word_count = len(timing)  # before interpolation fills in the rest
         all_trans_times = [t for w in trans_words_by_id.values() for t in (w.start_time, w.end_time)]
         fallback_start = min(all_trans_times) if all_trans_times else 0.0

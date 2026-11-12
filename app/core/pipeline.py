@@ -26,6 +26,7 @@ from app.core.jobs import JobManager
 from app.core.reference_first_corrector import ReferenceFirstCorrector, build_correct_lyrics_override
 from app.core.screens import generate_title_and_end_screens
 from app.core.separation import separate_audio
+from app.core.vaapi import enable_vaapi_for_lyrics_video
 from app.core.youtube import download_youtube_audio
 from app.transcribers import build_transcribers
 
@@ -342,6 +343,7 @@ def run_pipeline(
     blocking the HTTP request.
     """
     base_name = f"{sanitize_filename(artist)} - {sanitize_filename(title)}"
+    enable_vaapi_for_lyrics_video()
 
     # Working/intermediate files (transcription artifacts, separated stems,
     # title/end screens, per-variant KaraokeFinalise scratch dirs, lossless
@@ -731,6 +733,7 @@ def _regenerate_lyrics_video_and_export(
         styles = json.load(f)
 
     job_manager.set_stage(job_id, "re-rendering lyrics video")
+    enable_vaapi_for_lyrics_video()
     video_gen = VideoGenerator(
         output_dir=cache_job_dir,
         cache_dir=settings.cache_dir,

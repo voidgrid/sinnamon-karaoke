@@ -16,24 +16,34 @@ from karaoke_gen.lyrics_transcriber.utils.word_utils import WordUtils
 # spelling. 120 words stays inside the limit for ordinary lyrics.
 PROMPT_WORDS = 120
 
+# Engine name -> the module run as its worker process.
+WORKERS = {
+    "faster-whisper": "app.transcribers.fw_worker",
+    "torch-whisper": "app.transcribers.torch_whisper_worker",
+}
+
 
 def build_prompt(lyrics_text: str) -> str:
     return " ".join(lyrics_text.split()[:PROMPT_WORDS])
 
 
-class FasterWhisperTranscriber(BaseTranscriber):
-    """Word-level transcription with faster-whisper, steered by the pasted lyrics.
+class SubprocessWhisperTranscriber(BaseTranscriber):
+    """Word-level Whisper transcription run in a worker process.
 
     Replaces karaoke-gen's own local Whisper (whisper-timestamped), measured
     on one real song (2026-11-12): whisper-timestamped stretched the first
     word back to the start of the track, 7 seconds before the singing began,
-    in every run, where faster-whisper placed it within 0.15 s. It is also
-    about three times faster and uses about half the GPU memory at the same
-    model size. The prompt is optional and the caller decides when it is safe
-    (see app/transcribers/__init__.py).
+    in every run. Both engines below placed it within 0.15 s.
 
-    The transcription itself runs in a separate process (fw_worker.py): see
-    that file for why.
+    Two engines, one per GPU family, chosen in app/transcribers/__init__.py:
+    - faster-whisper (fw_worker.py) for NVIDIA and for CPU;
+    - OpenAI's own whisper on PyTorch (torch_whisper_worker.py) for Intel
+      GPUs, which faster-whisper's engine cannot use.
+
+    The transcription runs in a separate process so that all of its GPU
+    memory is released when it finishes, and, for faster-whisper, so its
+    CUDA 12 libraries never share a process with PyTorch (see fw_worker.py).
+    The prompt is optional and the caller decides when it is safe.
 
     audio_override, when set, is transcribed instead of the file
     LyricsTranscriber hands us. LyricsTranscriber always passes the track it
@@ -50,8 +60,12 @@ class FasterWhisperTranscriber(BaseTranscriber):
         cuda_libs_dir: str = "",
         audio_override: Optional[str] = None,
         logger: Optional[logging.Logger] = None,
+        engine: str = "faster-whisper",
     ):
         super().__init__(cache_dir=cache_dir, logger=logger)
+        if engine not in WORKERS:
+            raise ValueError(f"Unknown transcription engine: {engine}")
+        self.engine = engine
         self.model_size = model_size
         self.device = device or "auto"
         self.initial_prompt = build_prompt(lyrics_text)
@@ -59,7 +73,7 @@ class FasterWhisperTranscriber(BaseTranscriber):
         self.audio_override = audio_override
 
     def get_name(self) -> str:
-        return "FasterWhisper"
+        return "FasterWhisper" if self.engine == "faster-whisper" else "TorchWhisper"
 
     def transcribe(self, audio_filepath: str) -> TranscriptionData:
         return super().transcribe(self.audio_override or audio_filepath)
@@ -70,7 +84,7 @@ class FasterWhisperTranscriber(BaseTranscriber):
         or the model changed. Fold both in.
         """
         audio_hash = super()._get_file_hash(filepath)
-        extra = f"{self.model_size}\n{self.initial_prompt}".encode("utf-8")
+        extra = f"{self.engine}\n{self.model_size}\n{self.initial_prompt}".encode("utf-8")
         return hashlib.md5(audio_hash.encode("ascii") + extra).hexdigest()
 
     def _worker_env(self) -> Dict[str, str]:
@@ -88,14 +102,14 @@ class FasterWhisperTranscriber(BaseTranscriber):
 
     def _perform_transcription(self, audio_filepath: str) -> Dict[str, Any]:
         self.logger.info(
-            f"faster-whisper: model '{self.model_size}', device '{self.device}', "
+            f"{self.engine}: model '{self.model_size}', device '{self.device}', "
             f"prompt of {len(self.initial_prompt.split())} words, audio {audio_filepath}"
         )
         request = {
             "audio_path": audio_filepath,
             "model_size": self.model_size,
-            "device": "auto" if self.device not in ("cuda", "cpu") else self.device,
-            "download_root": os.path.join(str(self.cache_dir), "faster-whisper-models"),
+            "device": "auto" if self.device not in ("cuda", "cpu", "xpu") else self.device,
+            "download_root": os.path.join(str(self.cache_dir), f"{self.engine}-models"),
             "initial_prompt": self.initial_prompt or None,
         }
         with tempfile.TemporaryDirectory(prefix="fw-", dir=str(self.cache_dir)) as work:
@@ -105,7 +119,7 @@ class FasterWhisperTranscriber(BaseTranscriber):
                 json.dump(request, f)
 
             proc = subprocess.run(
-                [sys.executable, "-m", "app.transcribers.fw_worker", request_path, result_path],
+                [sys.executable, "-m", WORKERS[self.engine], request_path, result_path],
                 env=self._worker_env(),
                 cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                 capture_output=True,
@@ -113,12 +127,12 @@ class FasterWhisperTranscriber(BaseTranscriber):
             )
             if proc.returncode != 0 or not os.path.isfile(result_path):
                 tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
-                raise TranscriptionError(f"faster-whisper failed (exit {proc.returncode}): {tail}")
+                raise TranscriptionError(f"{self.engine} failed (exit {proc.returncode}): {tail}")
             with open(result_path, encoding="utf-8") as f:
                 result = json.load(f)
 
         self.logger.info(
-            f"faster-whisper: done on {result.get('device')} ({result.get('compute_type')}), "
+            f"{self.engine}: done on {result.get('device')} ({result.get('compute_type')}), "
             f"{sum(len(s['words']) for s in result['segments'])} words"
         )
         return result

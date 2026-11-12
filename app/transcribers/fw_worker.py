@@ -1,6 +1,6 @@
 """Runs one faster-whisper transcription and writes the result as JSON.
 
-Started as a separate process by FasterWhisperTranscriber, never imported by
+Started as a separate process by SubprocessWhisperTranscriber, never imported by
 the app. Two reasons for the process boundary:
 
 - faster-whisper's engine (CTranslate2) needs CUDA 12 libraries, while the

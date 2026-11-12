@@ -47,10 +47,11 @@ upstream releases installed from PyPI or Ubuntu.
 
 | Component | License | Image |
 |---|---|---|
-| NVIDIA CUDA 13 libraries (`nvidia-*` wheels: cuBLAS, cuDNN, cuFFT, cuSOLVER, cuSPARSE, NCCL, NVRTC and others), installed as dependencies of PyTorch | [NVIDIA proprietary](https://docs.nvidia.com/cuda/eula/) | both (same `requirements.txt`) |
+| NVIDIA CUDA 13 libraries (`nvidia-*` wheels: cuBLAS, cuDNN, cuFFT, cuSOLVER, cuSPARSE, NCCL, NVRTC and others), installed as dependencies of PyTorch's default build | [NVIDIA proprietary](https://docs.nvidia.com/cuda/eula/) | `nvidia` |
 | NVIDIA CUDA 12 cuBLAS and cuDNN (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12`), in `/opt/faster-whisper-cuda` for faster-whisper | [NVIDIA proprietary](https://docs.nvidia.com/cuda/eula/) | `nvidia` |
-| Intel oneAPI, from the `intel/deep-learning-essentials` base image | [Intel end user license](https://www.intel.com/content/www/us/en/developer/articles/license/end-user-license-agreement.html) | `sycl` |
-| Intel graphics compute runtime (`intel-opencl-icd`, `libze-intel-gpu1`) | MIT | `sycl` |
+| Intel oneAPI runtime libraries (`intel-sycl-rt`, `dpcpp-cpp-rt`, `intel-opencl-rt`, `intel-openmp`, `mkl`, `onemkl-sycl-*`, `tbb`, `umf`, `tcmlib`, `impi-rt`, `oneccl` and others), installed as dependencies of PyTorch's Intel GPU build | Intel's own terms; each package carries its license | `sycl` |
+| Intel GPU user-space drivers from the Kobuk-team PPA (`intel-opencl-icd`, `libze-intel-gpu1`, `libze1`) | MIT | `sycl` |
+| Intel media driver for VAAPI (`intel-media-va-driver-non-free`) | MIT, with non-free components | `sycl` |
 
 ## Other notable components
 
@@ -62,7 +63,6 @@ upstream releases installed from PyPI or Ubuntu.
 | [CTranslate2](https://github.com/OpenNMT/CTranslate2) (faster-whisper's inference engine) | MIT |
 | [ONNX Runtime](https://onnxruntime.ai) | MIT |
 | [openai-whisper](https://github.com/openai/whisper) | MIT |
-| [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (`sycl` image) | MIT |
 | [PyTorch](https://pytorch.org) | BSD-3-Clause and Apache-2.0 |
 | [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense |
 | [lyricsgenius](https://github.com/johnwmillr/LyricsGenius) | MIT |
@@ -76,17 +76,20 @@ upstream releases installed from PyPI or Ubuntu.
 
 The audio separation models and the Whisper model are downloaded on first use,
 not baked into the image, and come with their own terms from their publishers.
-The default Whisper model is the CTranslate2 conversion that faster-whisper
-fetches from Hugging Face (`Systran/faster-whisper-medium`).
+The `nvidia` image fetches the CTranslate2 conversion of Whisper from Hugging
+Face (`Systran/faster-whisper-medium`); the `sycl` image fetches OpenAI's own
+model file.
 
 ## How this list was made
 
-From the package metadata of the `nvidia` image built on 2026-11-12 (323
-Python packages, plus the two CUDA 12 packages in their own directory).
-Besides the ones named above, 287 declare a permissive license (MIT, BSD,
-Apache-2.0, ISC, PSF, MPL or similar) and four declare none
-in their metadata (`cuda-toolkit`, `docx2txt`, `fetch-lyrics-from-genius`,
-`spacy-syllables`). Only `karaoke-gen` and `faster-whisper` are pinned in `requirements.txt`, so the
+From the package metadata of both images as built on 2026-11-12. The `nvidia`
+image has 323 Python packages, plus the two CUDA 12 packages in their own
+directory; the `sycl` image has 330 and contains nothing from NVIDIA. Besides
+the ones named above, 287 (`nvidia`) and 289 (`sycl`) declare a permissive
+license (MIT, BSD, Apache-2.0, ISC, PSF, MPL or similar), and a few declare
+none in their metadata (`cuda-toolkit` in the `nvidia` image only, `docx2txt`,
+`fetch-lyrics-from-genius`, `spacy-syllables`). Only `karaoke-gen` and
+`faster-whisper` are pinned in `requirements.txt`, so the
 exact set can change between builds. To list what an image actually contains:
 
 ```sh

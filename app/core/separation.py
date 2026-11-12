@@ -1,7 +1,35 @@
 import os
 from typing import Any, Dict, Optional
 
+import torch
+from audio_separator.separator import Separator
 from karaoke_gen.audio_processor import AudioProcessor
+
+
+def _enable_intel_gpu_for_separation() -> None:
+    """Makes audio-separator use an Intel GPU when PyTorch can reach one.
+
+    audio-separator only ever selects CUDA, Apple's MPS or DirectML; with
+    none of those it settles on CPU. Its models are ordinary PyTorch, and
+    PyTorch's Intel build exposes an Arc GPU as the "xpu" device, so this
+    wraps its device setup to pick that instead of CPU. Measured on an Arc
+    B580 (2026-11-12): a 182 s song separated in 137 s against roughly
+    20 s per second of audio on CPU, and the GPU and CPU outputs matched to
+    about 100 dB.
+    """
+    if getattr(Separator.setup_torch_device, "_intel_gpu_aware", False):
+        return
+    original = Separator.setup_torch_device
+
+    def setup_torch_device(self, system_info):
+        original(self, system_info)
+        on_cpu = getattr(self.torch_device, "type", None) == "cpu"
+        if on_cpu and hasattr(torch, "xpu") and torch.xpu.is_available():
+            self.torch_device = torch.device("xpu")
+            self.logger.info(f"Intel GPU available, setting Torch device to xpu ({torch.xpu.get_device_name(0)})")
+
+    setup_torch_device._intel_gpu_aware = True
+    Separator.setup_torch_device = setup_torch_device
 
 
 def separate_audio(
@@ -20,6 +48,7 @@ def separate_audio(
     other_stems_models is deliberately empty - karaoke doesn't need isolated
     drums/bass/guitar stems, and skipping it avoids an extra htdemucs pass.
     """
+    _enable_intel_gpu_for_separation()
     processor = AudioProcessor(
         logger=logger,
         log_level=logger.level,

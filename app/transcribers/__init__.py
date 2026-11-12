@@ -8,16 +8,41 @@ from app.config import Settings
 logger = logging.getLogger(__name__)
 
 
+def intel_gpu_available() -> bool:
+    """True when PyTorch can reach an Intel GPU (its "xpu" device)."""
+    try:
+        import torch
+
+        return hasattr(torch, "xpu") and torch.xpu.is_available()
+    except Exception:
+        return False
+
+
+def _pick_engine(settings: Settings) -> Optional[str]:
+    """"auto" means: OpenAI whisper on PyTorch when an Intel GPU is present
+    (faster-whisper's engine supports only CPU and CUDA), faster-whisper
+    otherwise. None means karaoke-gen's own local Whisper.
+    """
+    choice = settings.whisper_engine
+    if choice == "karaoke-gen":
+        return None
+    if choice == "auto":
+        choice = "torch-whisper" if intel_gpu_available() else "faster-whisper"
+    if choice == "faster-whisper" and importlib.util.find_spec("faster_whisper") is None:
+        logger.warning("faster-whisper is not installed; falling back to karaoke-gen's local Whisper")
+        return None
+    if choice not in ("faster-whisper", "torch-whisper"):
+        raise ValueError(f"WHISPER_ENGINE must be auto, faster-whisper, torch-whisper or karaoke-gen, not {choice!r}")
+    return choice
+
+
 def build_transcribers(
     settings: Settings, lyrics_text: str, audio_override: Optional[str] = None
 ) -> Optional[Dict[str, dict]]:
-    """Picks the transcription engine for one job.
+    """Picks the transcription engine for one job (see _pick_engine).
 
-    Default is faster-whisper with the pasted lyrics as its prompt (see
-    app/transcribers/faster_whisper.py for the measurements behind that).
     Returning None makes LyricsTranscriber fall back to karaoke-gen's own
-    local Whisper; that happens when WHISPER_ENGINE=karaoke-gen is set, or
-    when faster-whisper is not installed in this image.
+    local Whisper.
 
     audio_override is the file Whisper should listen to when that is not the
     track the video is rendered against (an isolated vocal stem).
@@ -25,17 +50,12 @@ def build_transcribers(
     Whatever this returns must match LyricsTranscriber's internal shape,
     {"name": {"instance": BaseTranscriber(...), "priority": int}}, not bare
     BaseTranscriber instances, despite the constructor's type hint.
-
-    Still not built: a transcriber around the SYCL whisper-cli binary that
-    the Intel image compiles. Until then that image transcribes on CPU.
     """
-    if settings.whisper_engine != "faster-whisper":
-        return None
-    if importlib.util.find_spec("faster_whisper") is None:
-        logger.warning("faster-whisper is not installed; falling back to karaoke-gen's local Whisper")
+    engine = _pick_engine(settings)
+    if engine is None:
         return None
 
-    from app.transcribers.faster_whisper import FasterWhisperTranscriber
+    from app.transcribers.whisper_subprocess import SubprocessWhisperTranscriber
 
     # The lyrics prompt is only used on an isolated vocal stem. On the full
     # mix of a real song (2026-11-12) the prompted model stopped listening and
@@ -47,7 +67,7 @@ def build_transcribers(
     # them, and more of them matched.
     use_prompt = settings.whisper_prompt == "lyrics" and audio_override is not None
 
-    transcriber = FasterWhisperTranscriber(
+    transcriber = SubprocessWhisperTranscriber(
         cache_dir=settings.cache_dir,
         model_size=settings.whisper_model_size,
         device=os.getenv("WHISPER_DEVICE"),
@@ -55,5 +75,6 @@ def build_transcribers(
         cuda_libs_dir=settings.faster_whisper_cuda_libs,
         audio_override=audio_override,
         logger=logging.getLogger("sinnamon_karaoke.transcription"),
+        engine=engine,
     )
-    return {"faster_whisper": {"instance": transcriber, "priority": 1}}
+    return {engine.replace("-", "_"): {"instance": transcriber, "priority": 1}}

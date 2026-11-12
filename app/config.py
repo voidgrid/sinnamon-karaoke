@@ -23,9 +23,10 @@ class Settings:
     # lyrics), and on a real song "medium" matched as many pasted words as
     # "large-v3" while inventing fewer and using half the GPU memory.
     whisper_model_size: str = field(default_factory=lambda: os.getenv("WHISPER_MODEL_SIZE", "medium"))
-    # "faster-whisper" (default) or "karaoke-gen" for karaoke-gen's own local
-    # Whisper. See app/transcribers/.
-    whisper_engine: str = field(default_factory=lambda: os.getenv("WHISPER_ENGINE", "faster-whisper"))
+    # "auto" (default): OpenAI whisper on PyTorch when an Intel GPU is present,
+    # faster-whisper otherwise. Or force "faster-whisper", "torch-whisper", or
+    # "karaoke-gen" for karaoke-gen's own local Whisper. See app/transcribers/.
+    whisper_engine: str = field(default_factory=lambda: os.getenv("WHISPER_ENGINE", "auto"))
     # What faster-whisper listens to: "lead_vocals" (the isolated lead vocal
     # from the separation step), "vocals" (lead + backing) or "mix" (the
     # original track, as before).

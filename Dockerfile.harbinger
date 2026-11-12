@@ -1,55 +1,49 @@
-# Harbinger variant: Intel Arc B580 (SYCL). See Dockerfile.idoru for the
-# NVIDIA/CUDA variant - the two are separate images with unrelated base images
-# and GPU runtimes, not one Dockerfile with a build ARG (see CLAUDE.md "Dual-host
-# transcriber backend"). Single-container image: FastAPI web app + karaoke-gen
-# pipeline (audio-separator, LLM correction client) + SYCL whisper.cpp binary +
-# Intel GPU driver packages. Explicit design decision (see CLAUDE.md "Web app
-# architecture") - one image, one `docker run`, no multi-service coordination.
-ARG ONEAPI_VERSION=2025.3.3-0-devel-ubuntu24.04
-ARG WHISPER_CPP_REF=v1.9.1
-
-# --- Stage 1: build whisper.cpp with SYCL support (same as whisper-sycl/Dockerfile) ---
-FROM intel/deep-learning-essentials:${ONEAPI_VERSION} AS whisper-build
+# Intel GPU variant (image tag suffix "-sycl"): Intel Arc, tested on a B580.
+# See Dockerfile.idoru for the NVIDIA variant - two separate images, not one
+# Dockerfile with a build ARG. Single-container image: FastAPI web app +
+# karaoke-gen pipeline + Intel GPU user-space drivers.
+#
+# Everything GPU-side goes through PyTorch's Intel build, which reaches the
+# card as the "xpu" device and brings Intel's SYCL runtime with it as pip
+# packages: transcription (OpenAI whisper, app/transcribers/) and audio
+# separation (app/core/separation.py). That is why this is plain ubuntu:24.04
+# and not Intel's oneAPI development image, and why nothing from NVIDIA is
+# installed. Measured on the B580: a 182 s song separated in 137 s (about
+# 20 s per second of audio on CPU) and transcribed in under 30 s.
+#
+# Run it with the GPU passed through: --device /dev/dri:/dev/dri and the
+# host's video and render groups (--group-add).
+FROM ubuntu:24.04
 WORKDIR /app
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends build-essential cmake git ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
-
-ARG WHISPER_CPP_REF
-RUN git clone --depth 1 --branch ${WHISPER_CPP_REF} https://github.com/ggml-org/whisper.cpp.git .
-
-ARG GGML_SYCL_F16=OFF
-RUN if [ "${GGML_SYCL_F16}" = "ON" ]; then OPT_SYCL_F16="-DGGML_SYCL_F16=ON"; else OPT_SYCL_F16=""; fi && \
-    cmake -B build -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release ${OPT_SYCL_F16} && \
-    cmake --build build --config Release -j"$(nproc)"
-
-# --- Stage 2: runtime - oneAPI + GPU drivers + Python app ---
-FROM intel/deep-learning-essentials:${ONEAPI_VERSION} AS runtime
-WORKDIR /app
-
-# Kobuk-team PPA: Battlemage (Arc B580) GPU compute driver packages.
-# Package names verified against the PPA's published binaries for Ubuntu
-# noble/amd64 (intel-opencl-icd, libze-intel-gpu1) - see whisper-sycl/Dockerfile.
+# Kobuk-team PPA: current Intel GPU user-space drivers for Battlemage (Arc
+# B-series). intel-opencl-icd, libze-intel-gpu1 and libze1 are the compute
+# runtime PyTorch needs; intel-media-va-driver-non-free is the VAAPI driver
+# for hardware video encoding (opt-in, see app/core/vaapi.py).
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         python3 python3-venv python3-dev build-essential ffmpeg fonts-dejavu-core \
-        software-properties-common gpg-agent curl unzip && \
+        software-properties-common gpg-agent curl unzip ca-certificates && \
     add-apt-repository -y ppa:kobuk-team/intel-graphics && \
     apt-get update && \
-    apt-get install -y --no-install-recommends intel-opencl-icd libze-intel-gpu1 && \
+    apt-get install -y --no-install-recommends \
+        intel-opencl-icd libze-intel-gpu1 libze1 intel-media-va-driver-non-free && \
     apt-get purge -y software-properties-common gpg-agent && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
-
-COPY --from=whisper-build /app/build /opt/whisper-sycl/build
-ENV PATH=/opt/whisper-sycl/build/bin:$PATH
-ENV LD_LIBRARY_PATH=/opt/whisper-sycl/build/bin:$LD_LIBRARY_PATH
 
 # Ubuntu 24.04's system Python is externally-managed (PEP 668) - use a venv
 # rather than --break-system-packages, so apt's own python tooling is untouched.
 RUN python3 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
+
+# PyTorch's Intel GPU build, installed before requirements.txt so the
+# dependencies there find torch already satisfied and do not replace it with
+# the default build (which carries about 4 GB of NVIDIA CUDA libraries that
+# an Intel card cannot use). Keep the version equal to the one
+# requirements.txt would otherwise resolve.
+RUN pip install --no-cache-dir torch==2.15.0 torchvision torchaudio \
+        --index-url https://download.pytorch.org/whl/xpu
 
 # deno: JS runtime yt-dlp needs to solve YouTube's signature/n-challenges
 # (app/core/youtube.py) - without it, yt-dlp falls back to a less reliable
@@ -100,9 +94,9 @@ RUN mkdir -p /data/output /data/cache /data/uploads
 # container writes into bind-mounted host directories (/data/karaoke,
 # cache, uploads) come out owned by them, not root - no sudo needed to
 # manage/delete job output afterward (root-owned leftovers from before this
-# change were the concrete problem that prompted it). Both this image's base
-# (intel/deep-learning-essentials) and Dockerfile.idoru's (ubuntu:24.04)
-# already ship a preexisting "ubuntu" user at exactly uid/gid 1000 - reusing
+# change were the concrete problem that prompted it). The ubuntu:24.04 base,
+# shared with Dockerfile.idoru,
+# already ships a preexisting "ubuntu" user at exactly uid/gid 1000 - reusing
 # it rather than creating a second, confirmed by checking both base images
 # directly before assuming. /dev/dri GPU access for this user comes from
 # docker-compose's group_add (host video/render GIDs) at container start,
@@ -111,7 +105,7 @@ RUN mkdir -p /data/output /data/cache /data/uploads
 # writes an intermediate output file to a relative (cwd-based) path during
 # separation, not the track_output_dir we pass it - confirmed by a real
 # "[Errno 2] No such file or directory" failure with /app root-owned.
-RUN chown -R 1000:1000 /app /data/output /data/cache /data/uploads /opt/whisper-sycl
+RUN chown -R 1000:1000 /app /data/output /data/cache /data/uploads
 USER 1000:1000
 ENV HOME=/home/ubuntu
 
