@@ -13,7 +13,6 @@ logger = logging.getLogger(__name__)
 class JobStatus(str, Enum):
     QUEUED = "queued"
     RUNNING = "running"
-    AWAITING_REVIEW = "awaiting_review"
     COMPLETED = "completed"
     FAILED = "failed"
 
@@ -26,7 +25,6 @@ class Job:
     error: Optional[str] = None
     outputs: Dict[str, str] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
-    review_pending: bool = False
 
 
 class JobManager:
@@ -55,7 +53,7 @@ class JobManager:
             return self._jobs.get(job_id)
 
     def get_active_job(self) -> Optional[Job]:
-        """Returns whichever job is queued/running/awaiting review, if any.
+        """Returns whichever job is queued or running, if any.
 
         Used by the frontend to refuse a second concurrent submission (this
         JobManager only ever has one worker - see max_workers below - so a
@@ -67,7 +65,7 @@ class JobManager:
         """
         with self._lock:
             for job in self._jobs.values():
-                if job.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.AWAITING_REVIEW):
+                if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
                     return job
         return None
 
@@ -76,14 +74,6 @@ class JobManager:
             job = self._jobs.get(job_id)
             if job:
                 job.stage = stage
-
-    def set_review_pending(self, job_id: str, pending: bool) -> None:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job:
-                job.review_pending = pending
-                job.status = JobStatus.AWAITING_REVIEW if pending else JobStatus.RUNNING
-                job.stage = "awaiting lyric review" if pending else "reviewed, continuing"
 
     def submit(self, job_id: str, fn: Callable[[], Dict[str, str]]) -> None:
         def _run():

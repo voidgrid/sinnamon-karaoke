@@ -52,6 +52,16 @@ ENV PATH=/opt/deno/bin:$PATH
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# faster-whisper's engine (CTranslate2) is built against CUDA 12, while the
+# PyTorch above brings CUDA 13. These are the two CUDA 12 libraries it needs
+# on an NVIDIA GPU, as its own documentation lists them. They go in their own
+# directory, not the venv: both CUDA generations ship a libcudnn.so.9, so
+# installing them side by side would overwrite PyTorch's copy. Only the
+# transcription subprocess puts this directory on its library path
+# (app/transcribers/faster_whisper.py).
+RUN pip install --no-cache-dir --no-deps --target /opt/faster-whisper-cuda \
+        nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+
 # karaoke-gen's lyrics correction pipeline needs these at runtime for syllable
 # counting (spacy) and pronunciation lookup (nltk's cmudict) - not pip
 # dependencies, so not pulled in by requirements.txt. Bake in at build time
@@ -102,7 +112,5 @@ RUN chown -R 1000:1000 /app /data/output /data/cache /data/uploads
 USER 1000:1000
 ENV HOME=/home/ubuntu
 
-# 8001: the lyric-review UI, runs as a genuinely separate server - see
-# app/main.py (same reasoning as Dockerfile.harbinger's identical EXPOSE).
-EXPOSE 8000 8001
+EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

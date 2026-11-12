@@ -19,9 +19,27 @@ class Settings:
     # from the environment directly (see CLAUDE.md), nothing to wire up here.
     correction_model: str = field(default_factory=lambda: os.getenv("CORRECTION_MODEL", ""))
 
-    # Whisper: falls back to karaoke-gen's default local (CPU) whisper until
-    # the custom SYCL BaseTranscriber wrapper (app/transcribers/) is built.
-    whisper_model_size: str = field(default_factory=lambda: os.getenv("WHISPER_MODEL_SIZE", "large-v3"))
+    # Whisper only supplies timing here (the words come from the pasted
+    # lyrics), and on a real song "medium" matched as many pasted words as
+    # "large-v3" while inventing fewer and using half the GPU memory.
+    whisper_model_size: str = field(default_factory=lambda: os.getenv("WHISPER_MODEL_SIZE", "medium"))
+    # "faster-whisper" (default) or "karaoke-gen" for karaoke-gen's own local
+    # Whisper. See app/transcribers/.
+    whisper_engine: str = field(default_factory=lambda: os.getenv("WHISPER_ENGINE", "faster-whisper"))
+    # What faster-whisper listens to: "lead_vocals" (the isolated lead vocal
+    # from the separation step), "vocals" (lead + backing) or "mix" (the
+    # original track, as before).
+    whisper_audio: str = field(default_factory=lambda: os.getenv("WHISPER_AUDIO", "lead_vocals"))
+    # "lyrics" passes the opening of the pasted lyrics to faster-whisper as
+    # its prompt; "none" does not. Only ever applied when Whisper is listening
+    # to a vocal stem - see app/transcribers/__init__.py for why.
+    whisper_prompt: str = field(default_factory=lambda: os.getenv("WHISPER_PROMPT", "lyrics"))
+    # Where the CUDA 12 cuBLAS/cuDNN that faster-whisper needs on an NVIDIA GPU
+    # are installed (Dockerfile.idoru). Only the transcription subprocess gets
+    # them on its library path. Ignored when the directory does not exist.
+    faster_whisper_cuda_libs: str = field(
+        default_factory=lambda: os.getenv("FASTER_WHISPER_CUDA_LIBS", "/opt/faster-whisper-cuda")
+    )
 
     # Lyrics auto-search (app/core/lyrics_providers.py) - both optional, LRCLib
     # needs neither and works with both unset. Free token at

@@ -193,8 +193,7 @@ class ReferenceFirstCorrector:
 
 def build_correct_lyrics_override(controller) -> Callable[..., None]:
     """Replaces LyricsTranscriber.correct_lyrics() on a constructed controller
-    instance (same monkeypatch pattern as app/core/review.py's
-    build_review_hook for _run_review).
+    instance.
 
     Confirmed by reading controller.py's correct_lyrics() directly: the
     `corrector=` constructor param is NOT used there - that method always

@@ -115,9 +115,5 @@ RUN chown -R 1000:1000 /app /data/output /data/cache /data/uploads /opt/whisper-
 USER 1000:1000
 ENV HOME=/home/ubuntu
 
-# 8001: the lyric-review UI (karaoke-gen's bundled Next.js frontend) - runs as
-# a genuinely separate server, not a path-prefixed mount, because its static
-# export has no basePath and 404s its own assets under a prefix (see
-# app/main.py). Only reachable while a job is actually awaiting review.
-EXPOSE 8000 8001
+EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -14,12 +14,16 @@ from karaoke_gen.lyrics_transcriber.output.video import VideoGenerator
 from karaoke_gen.utils import sanitize_filename
 
 from app.config import Settings
-from app.core.ass_timing import parse_ass_lines, rescale_line, set_line_word_boundaries, shift_ass_file
+from app.core.ass_timing import (
+    ass_to_lrc,
+    parse_ass_lines,
+    rescale_line,
+    set_line_word_boundaries,
+    shift_ass_file,
+)
 from app.core.finalize import finalize
 from app.core.jobs import JobManager
 from app.core.reference_first_corrector import ReferenceFirstCorrector, build_correct_lyrics_override
-from app.core.review import build_review_hook
-from app.core.review_proxy import review_proxy
 from app.core.screens import generate_title_and_end_screens
 from app.core.separation import separate_audio
 from app.core.youtube import download_youtube_audio
@@ -28,6 +32,17 @@ from app.transcribers import build_transcribers
 logger = logging.getLogger(__name__)
 
 JOB_META_FILENAME = "job_meta.json"
+
+# Isolated vocal stem (key in a job's stem_audio) -> name of its video
+# variant. The variant name is also its scratch directory under the job's
+# cache directory and the "video_<name>" output key. "backing_vocals" is
+# already the variant with the music and backing vocals but no lead, hence
+# "backing_vocals_no_music" for the bare backing-vocal stem.
+STEM_VIDEO_VARIANTS = {
+    "audio_vocals_only": "vocals_only",
+    "audio_lead_vocals_only": "lead_vocals_only",
+    "audio_backing_vocals_only": "backing_vocals_no_music",
+}
 
 
 def _normalize_image_to_png(src_path: str, dest_dir: str, name: str) -> str:
@@ -106,6 +121,23 @@ def _consolidate_inputs_into_cache_dir(
     return audio_filepath
 
 
+def _stem_audio_from_separation(separation: dict) -> Dict[str, str]:
+    """The isolated vocal files a separation run leaves behind, keyed by the
+    output name they are offered under. Missing ones are left out.
+    """
+    stems: Dict[str, str] = {}
+    all_vocals = separation.get("clean_instrumental", {}).get("vocals")
+    if all_vocals:
+        stems["audio_vocals_only"] = all_vocals
+    for per_model in separation.get("backing_vocals", {}).values():
+        if per_model.get("lead_vocals"):
+            stems["audio_lead_vocals_only"] = per_model["lead_vocals"]
+        if per_model.get("backing_vocals"):
+            stems["audio_backing_vocals_only"] = per_model["backing_vocals"]
+        break
+    return stems
+
+
 def _write_job_meta(cache_job_dir: str, **fields) -> None:
     meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
     existing = {}
@@ -128,6 +160,7 @@ def _finalize_and_export(
     backing_vocals_audio: Optional[str],
     clean_instrumental: Optional[str],
     output_format: str,
+    stem_audio: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     """Mux instrumental audio, encode final video(s)/CDG, copy the finished
     deliverables into final_output_dir. Shared by both a fresh run_pipeline()
@@ -159,6 +192,13 @@ def _finalize_and_export(
             finalize_jobs.append(("backing_vocals", backing_vocals_audio))
         if clean_instrumental:
             finalize_jobs.append(("no_vocals", clean_instrumental))
+        # A video for each isolated vocal file as well (explicit user request,
+        # 2026-11-12: the separate files need video variants, as on croonify).
+        # Each is one more full KaraokeFinalise encode.
+        for stem_key, variant_key in STEM_VIDEO_VARIANTS.items():
+            stem_path = (stem_audio or {}).get(stem_key)
+            if stem_path and os.path.isfile(stem_path):
+                finalize_jobs.append((variant_key, stem_path))
         # CDG piggybacks on whichever mp4 variant would be picked by
         # default (same preference order as the old select_instrumental()
         # helper) - avoids a fully redundant 4th KaraokeFinalise run (each
@@ -226,6 +266,13 @@ def _finalize_and_export(
         outputs["audio_with_backing_vocals"] = backing_vocals_audio
     if clean_instrumental:
         outputs["audio_no_vocals"] = clean_instrumental
+    # The isolated vocal stems too (all vocals, lead only, backing only) -
+    # explicit user request, 2026-11-12, to offer the separate files the way
+    # croonify does. Also straight from cache; jobs from before this was
+    # recorded in job_meta.json simply don't have them.
+    for key, path in (stem_audio or {}).items():
+        if path and os.path.isfile(path):
+            outputs[key] = path
 
     # Copy just the finished karaoke deliverables (+ the corrected lyrics
     # text, explicit user request) into the human-named, Drive-facing
@@ -241,6 +288,12 @@ def _finalize_and_export(
         "video_backing_vocals_720p": "Backing Vocals Only 720p",
         "video_no_vocals": "No Vocals",
         "video_no_vocals_720p": "No Vocals 720p",
+        "video_vocals_only": "Vocals Only",
+        "video_vocals_only_720p": "Vocals Only 720p",
+        "video_lead_vocals_only": "Lead Vocals Only",
+        "video_lead_vocals_only_720p": "Lead Vocals Only 720p",
+        "video_backing_vocals_no_music": "Backing Vocals Only, No Music",
+        "video_backing_vocals_no_music_720p": "Backing Vocals Only, No Music 720p",
         "cdg_zip": "CDG",
     }
     karaoke_output_keys = [k for k in outputs if k.startswith("video_") or k == "cdg_zip"]
@@ -270,7 +323,6 @@ def run_pipeline(
     title: str,
     lyrics_text: str,
     output_format: str,
-    enable_review: bool = False,
     start_image_path: Optional[str] = None,
     lyrics_background_image_path: Optional[str] = None,
     end_image_path: Optional[str] = None,
@@ -349,7 +401,45 @@ def run_pipeline(
         created_at=datetime.now(timezone.utc).isoformat(),
     )
 
-    # --- 1. Lyrics timing: transcription + correction against pasted lyrics ---
+    # --- 1. Audio separation: the three croonify-style tracks ---
+    # Runs before transcription (it used to run after) so Whisper can listen
+    # to the isolated lead vocal instead of the full mix - see
+    # settings.whisper_audio. Nothing here depends on the transcription.
+    job_manager.set_stage(job_id, "separating audio")
+    separation = separate_audio(
+        logger=logger,
+        cache_dir=settings.cache_dir,
+        audio_filepath=audio_filepath,
+        base_name=base_name,
+        track_output_dir=cache_job_dir,
+    )
+    combined = separation.get("combined_instrumentals", {})
+    backing_vocals_audio = next(iter(combined.values())) if combined else None
+    clean_instrumental = separation.get("clean_instrumental", {}).get("instrumental")
+    if not backing_vocals_audio and not clean_instrumental:
+        raise RuntimeError("Audio separation did not produce an instrumental track")
+
+    stem_audio = _stem_audio_from_separation(separation)
+
+    _write_job_meta(
+        cache_job_dir,
+        audio_filepath=audio_filepath,
+        backing_vocals_audio=backing_vocals_audio,
+        clean_instrumental=clean_instrumental,
+        stem_audio=stem_audio,
+    )
+
+    # What Whisper listens to. LyricsTranscriber itself must keep the original
+    # track (it renders the lyrics video against it), so a stem is passed to
+    # our own transcriber as an override. Falls back to the full mix when the
+    # stem is missing or karaoke-gen's own Whisper is in use.
+    whisper_audio_override = None
+    if settings.whisper_audio == "lead_vocals":
+        whisper_audio_override = stem_audio.get("audio_lead_vocals_only") or stem_audio.get("audio_vocals_only")
+    elif settings.whisper_audio == "vocals":
+        whisper_audio_override = stem_audio.get("audio_vocals_only")
+
+    # --- 2. Lyrics timing: transcription + correction against pasted lyrics ---
     output_config = OutputConfig(
         output_styles_json=job_styles_json,
         output_dir=cache_job_dir,
@@ -381,9 +471,9 @@ def run_pipeline(
             metadata={"title": title, "artist": artist},
         )
     }
-    # None until the custom SYCL BaseTranscriber wrapper exists (app/transcribers/) -
-    # falls back to LyricsTranscriber's own default (local CPU whisper) until then.
-    transcribers = build_transcribers(settings)
+    # faster-whisper prompted with the pasted lyrics, or None to fall back to
+    # karaoke-gen's own local Whisper (configured by transcriber_config above).
+    transcribers = build_transcribers(settings, lyrics_text, audio_override=whisper_audio_override)
 
     job_manager.set_stage(job_id, "transcribing")
     controller = LyricsTranscriber(
@@ -416,17 +506,10 @@ def run_pipeline(
     # app/core/reference_first_corrector.py:build_correct_lyrics_override.
     controller.correct_lyrics = build_correct_lyrics_override(controller)
 
-    # Lyric/timing review is optional per job, not a mandatory gate - only
-    # attach our review flow when requested. If not, leave _run_review() as
-    # the library's original method: process() always calls it once
-    # transcription_corrected exists, but that method itself no-ops (besides a
-    # countdown step we don't use, add_countdown=False) when
-    # output_config.enable_review is False, which is our default here.
-    if enable_review:
-        # Replace with our own web-app-compatible review flow - see
-        # app/core/review.py for why the library's own version
-        # (webbrowser.open + hardcoded local port) can't be used directly.
-        controller._run_review = build_review_hook(controller, job_manager, job_id, review_proxy)
+    # No mid-job review step: process() still calls the library's own
+    # _run_review(), which does nothing with enable_review=False (set above).
+    # Lyrics are reviewed in the form before submitting, and timing is
+    # corrected afterwards in the "Align lines" editor.
 
     result = controller.process()
 
@@ -438,28 +521,6 @@ def run_pipeline(
     with_vocals_path = os.path.join(cache_job_dir, f"{base_name} (With Vocals).mkv")
     if os.path.abspath(result.video_filepath) != os.path.abspath(with_vocals_path):
         shutil.copy2(result.video_filepath, with_vocals_path)
-
-    # --- 2. Audio separation: the three croonify-style tracks ---
-    job_manager.set_stage(job_id, "separating audio")
-    separation = separate_audio(
-        logger=controller.logger,
-        cache_dir=settings.cache_dir,
-        audio_filepath=audio_filepath,
-        base_name=base_name,
-        track_output_dir=cache_job_dir,
-    )
-    combined = separation.get("combined_instrumentals", {})
-    backing_vocals_audio = next(iter(combined.values())) if combined else None
-    clean_instrumental = separation.get("clean_instrumental", {}).get("instrumental")
-    if not backing_vocals_audio and not clean_instrumental:
-        raise RuntimeError("Audio separation did not produce an instrumental track")
-
-    _write_job_meta(
-        cache_job_dir,
-        audio_filepath=audio_filepath,
-        backing_vocals_audio=backing_vocals_audio,
-        clean_instrumental=clean_instrumental,
-    )
 
     # --- 3. Title/end screens (required by KaraokeFinalise's video path) ---
     job_manager.set_stage(job_id, "generating title/end screens")
@@ -486,6 +547,7 @@ def run_pipeline(
         backing_vocals_audio=backing_vocals_audio,
         clean_instrumental=clean_instrumental,
         output_format=output_format,
+        stem_audio=stem_audio,
     )
 
     _write_job_meta(cache_job_dir, output_format=output_format)
@@ -524,6 +586,7 @@ def reprocess_job(
     audio_filepath = meta["audio_filepath"]
     backing_vocals_audio = meta.get("backing_vocals_audio")
     clean_instrumental = meta.get("clean_instrumental")
+    stem_audio = meta.get("stem_audio")
 
     styles_path = os.path.join(cache_job_dir, "styles.json")
     with open(styles_path) as f:
@@ -563,6 +626,7 @@ def reprocess_job(
         backing_vocals_audio=backing_vocals_audio,
         clean_instrumental=clean_instrumental,
         output_format=output_format,
+        stem_audio=stem_audio,
     )
 
     _write_job_meta(
@@ -660,6 +724,7 @@ def _regenerate_lyrics_video_and_export(
     audio_filepath = meta["audio_filepath"]
     backing_vocals_audio = meta.get("backing_vocals_audio")
     clean_instrumental = meta.get("clean_instrumental")
+    stem_audio = meta.get("stem_audio")
     ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke).ass")
 
     with open(os.path.join(cache_job_dir, "styles.json")) as f:
@@ -680,10 +745,37 @@ def _regenerate_lyrics_video_and_export(
     # "in place" reuses it isn't something to rely on) - remove them so
     # fresh links get created below.
     video_gen.generate_video(ass_path=ass_path, audio_path=audio_filepath, output_prefix=base_name)
-    for variant_key in ("with_vocals", "backing_vocals", "no_vocals", "cdg_only"):
-        stale = os.path.join(cache_job_dir, variant_key, f"{base_name} (With Vocals).mkv")
-        if os.path.isfile(stale):
-            os.remove(stale)
+
+    # The CDG is generated from (Karaoke).lrc, which was written once at
+    # transcription time and knows nothing about edits made to the .ass since.
+    # Rebuild it from the .ass so a regenerated CDG gets the edited timing
+    # too. The first time, keep the original aside: it supplies the text and
+    # line breaks, and only the times are replaced.
+    lrc_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke).lrc")
+    original_lrc_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke) (Original).lrc")
+    if os.path.isfile(lrc_path):
+        if not os.path.isfile(original_lrc_path):
+            shutil.copy2(lrc_path, original_lrc_path)
+        ass_to_lrc(ass_path, lrc_path, structure_lrc_path=original_lrc_path)
+
+    # KaraokeFinalise does not rebuild a CDG it already finds: if a variant
+    # directory still holds (Karaoke).cdg and (Karaoke).mp3 from the last
+    # run, it just zips those again (confirmed by a regenerate that produced
+    # a byte-identical CDG after a timing edit). Remove them, and the .toml
+    # they were composed from, so the CDG is generated from the new .lrc.
+    stale_suffixes = (
+        "(With Vocals).mkv",
+        "(Karaoke).lrc",
+        "(Karaoke).cdg",
+        "(Karaoke).mp3",
+        "(Karaoke).toml",
+        "(Final Karaoke CDG).zip",
+    )
+    for variant_key in ("with_vocals", "backing_vocals", "no_vocals", "cdg_only", *STEM_VIDEO_VARIANTS.values()):
+        for suffix in stale_suffixes:
+            stale = os.path.join(cache_job_dir, variant_key, f"{base_name} {suffix}")
+            if os.path.isfile(stale):
+                os.remove(stale)
 
     final_output_dir = os.path.join(settings.output_dir, cache_job_name)
     os.makedirs(final_output_dir, exist_ok=True)
@@ -698,6 +790,7 @@ def _regenerate_lyrics_video_and_export(
         backing_vocals_audio=backing_vocals_audio,
         clean_instrumental=clean_instrumental,
         output_format=output_format,
+        stem_audio=stem_audio,
     )
 
     _write_job_meta(cache_job_dir, output_format=output_format)

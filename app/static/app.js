@@ -2,8 +2,6 @@ const form = document.getElementById("job-form");
 const statusSection = document.getElementById("status");
 const statusText = document.getElementById("status-text");
 const statusSpinner = document.getElementById("status-spinner");
-const reviewLink = document.getElementById("review-link");
-const reviewLinkAnchor = document.getElementById("review-link-anchor");
 const videoPreview = document.getElementById("video-preview");
 const previewVersionPicker = document.getElementById("preview-version-picker");
 const downloads = document.getElementById("downloads");
@@ -17,6 +15,9 @@ const PREVIEW_VARIANTS = [
   { key: "with_vocals", label: "With Vocals" },
   { key: "backing_vocals", label: "Backing Vocals Only" },
   { key: "no_vocals", label: "No Vocals" },
+  { key: "vocals_only", label: "Vocals Only" },
+  { key: "lead_vocals_only", label: "Lead Vocals Only" },
+  { key: "backing_vocals_no_music", label: "Backing Vocals Only, No Music" },
 ];
 
 function buildPreviewPicker(jobId, outputs) {
@@ -105,12 +106,6 @@ function setJobLock(active) {
 })();
 
 
-// The review UI runs on its own port (REVIEW_PORT, default 8001 - see
-// app/main.py) rather than under a path on this same origin, because its
-// Next.js export has no basePath and 404s its own assets under a prefix.
-// Hardcoded here to match that default; keep in sync if REVIEW_PORT changes.
-const REVIEW_PORT = 8001;
-
 const lyricsText = document.getElementById("lyrics-text");
 const lyricsFile = document.getElementById("lyrics-file");
 const lyricsUrl = document.getElementById("lyrics-url");
@@ -194,10 +189,19 @@ const OUTPUT_LABELS = {
   video_backing_vocals_720p: "Video - backing vocals only (720p, quick preview)",
   video_no_vocals: "Video - no vocals (best quality)",
   video_no_vocals_720p: "Video - no vocals (720p, quick preview)",
+  video_vocals_only: "Video - vocals only (best quality)",
+  video_vocals_only_720p: "Video - vocals only (720p, quick preview)",
+  video_lead_vocals_only: "Video - lead vocals only (best quality)",
+  video_lead_vocals_only_720p: "Video - lead vocals only (720p, quick preview)",
+  video_backing_vocals_no_music: "Video - backing vocals only, no music (best quality)",
+  video_backing_vocals_no_music_720p: "Video - backing vocals only, no music (720p, quick preview)",
   cdg_zip: "CDG + MP3 package",
   audio_with_vocals: "Audio - with vocals",
   audio_with_backing_vocals: "Audio - with backing vocals",
   audio_no_vocals: "Audio - no vocals",
+  audio_vocals_only: "Audio - vocals only (lead + backing)",
+  audio_lead_vocals_only: "Audio - lead vocals only",
+  audio_backing_vocals_only: "Audio - backing vocals only",
 };
 
 form.addEventListener("submit", async (e) => {
@@ -215,7 +219,6 @@ form.addEventListener("submit", async (e) => {
   // Checkboxes are absent from FormData entirely when unchecked, and send
   // "on" (not "true") when checked - set an explicit boolean string so the
   // backend's Form(bool) parsing doesn't have to guess either.
-  formData.set("enable_review", form.enable_review.checked ? "true" : "false");
   // An untouched <input type="file"> still adds an (empty) entry to
   // FormData, and an empty text input adds an empty string - strip whichever
   // audio source wasn't used so the backend sees exactly one, not "both"
@@ -815,10 +818,6 @@ function watchJob(jobId) {
   ws.onmessage = (event) => {
     const data = JSON.parse(event.data);
     statusText.textContent = `${data.status} - ${data.stage}`;
-    reviewLink.hidden = data.status !== "awaiting_review";
-    if (data.status === "awaiting_review") {
-      reviewLinkAnchor.href = `${window.location.protocol}//${window.location.hostname}:${REVIEW_PORT}/app/jobs/local/review`;
-    }
 
     if (data.status === "failed") {
       statusText.textContent = `Failed: ${data.error}`;

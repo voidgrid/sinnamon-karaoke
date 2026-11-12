@@ -33,7 +33,7 @@ def health():
 
 @router.get("/jobs/current")
 def get_current_job():
-    """Whichever job is queued/running/awaiting review, if any - explicit
+    """Whichever job is queued or running, if any - explicit
     user request, 2026-08-15: a visible "busy" state so a second song can't
     get submitted while one is still processing (this app only has one
     worker - see app/core/jobs.py - so a second submission would just queue
@@ -90,11 +90,22 @@ def _save_upload_if_present(upload: Optional[UploadFile], dest_dir: str) -> Opti
     multipart form data as an UploadFile with an empty filename, not as
     absent - checking .filename (not just truthiness) is what makes these
     fields genuinely optional.
+
+    The client-supplied filename is reduced to its last path component
+    before use: it is attacker-controlled, and a name like "../x" joined
+    onto dest_dir as-is writes outside it. Backslashes count as separators
+    too, since a Windows client may send a full path. A name with nothing
+    usable left ("..", "dir/") is saved as "upload" rather than rejected:
+    callers have already created the job by the time this runs, and an
+    exception here would leave it queued forever, blocking every later job.
     """
     if upload is None or not upload.filename:
         return None
+    filename = os.path.basename(upload.filename.replace("\\", "/"))
+    if filename in ("", ".", ".."):
+        filename = "upload"
     os.makedirs(dest_dir, exist_ok=True)
-    dest_path = os.path.join(dest_dir, upload.filename)
+    dest_path = os.path.join(dest_dir, filename)
     with open(dest_path, "wb") as f:
         shutil.copyfileobj(upload.file, f)
     return dest_path
@@ -108,7 +119,6 @@ async def create_job(
     title: str = Form(...),
     lyrics_text: str = Form(...),
     output_format: str = Form(...),  # "mp4", "cdg", or "both"
-    enable_review: bool = Form(False),  # pause for lyric/timing review before finalizing
     # Optional custom images (explicit user request, 2026-08-15) - override
     # the shared default_styles.json's title/lyrics-background/end images
     # for just this job. karaoke-gen already supports all three natively
@@ -158,7 +168,6 @@ async def create_job(
             title=title,
             lyrics_text=lyrics_text,
             output_format=output_format,
-            enable_review=enable_review,
             start_image_path=start_image_path,
             lyrics_background_image_path=lyrics_background_image_path,
             end_image_path=end_image_path,
@@ -367,7 +376,7 @@ def save_line_timing(name: str, index: int, edit: LineTimingEdit):
         edit_line_timing(
             cache_job_name=name, settings=settings, line_index=index, new_start=edit.start, new_end=edit.end
         )
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
         raise HTTPException(status_code=404, detail=str(e))
     return {"saved": True}
 
