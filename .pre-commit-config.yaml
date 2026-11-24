@@ -21,3 +21,9 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [pre-push]
+      - id: markdownlint
+        name: markdownlint
+        entry: scripts/lint-md.sh  # pinned markdownlint-cli2 in Docker, same in every repo
+        language: system
+        types: [markdown]
+        pass_filenames: false
