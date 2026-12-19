@@ -66,6 +66,15 @@ def build_transcribers(
     # same words heard in the same places, spelled the way the lyrics spell
     # them, and more of them matched.
     use_prompt = settings.whisper_prompt == "lyrics" and audio_override is not None
+    # Aligning the pasted lyrics to the vocal stem (stable-ts) beats
+    # transcribing and matching. Only on an isolated stem, with lyrics, and
+    # when stable-ts is installed; otherwise the plain transcription runs.
+    align = (
+        settings.whisper_align == "on"
+        and audio_override is not None
+        and bool(lyrics_text.strip())
+        and importlib.util.find_spec("stable_whisper") is not None
+    )
 
     transcriber = SubprocessWhisperTranscriber(
         cache_dir=settings.cache_dir,
@@ -76,5 +85,6 @@ def build_transcribers(
         audio_override=audio_override,
         logger=logging.getLogger("sinnamon_karaoke.transcription"),
         engine=engine,
+        align_text=lyrics_text if align else "",
     )
     return {engine.replace("-", "_"): {"instance": transcriber, "priority": 1}}

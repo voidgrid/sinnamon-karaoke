@@ -5,3 +5,4 @@
    inside a fresh container build with no .git directory context. */
 @source "./index.html";
 @source "./app.js";
+@source "./editor.js";

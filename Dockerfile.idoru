@@ -52,6 +52,14 @@ ENV PATH=/opt/deno/bin:$PATH
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# stable-ts aligns the pasted lyrics to the vocal stem (app/transcribers/
+# fw_worker.py). It imports torchaudio, whose release always pins its own
+# exact torch, so a normal install would swap the PyTorch above for an older
+# one. Install both without dependencies: torchaudio 2.11 works with the torch
+# here for the one function stable-ts uses (resample), checked on the built
+# image. Their other requirements are already installed with openai-whisper.
+RUN pip install --no-cache-dir --no-deps stable-ts==2.19.1 torchaudio==2.11.1 more-itertools
+
 # faster-whisper's engine (CTranslate2) is built against CUDA 12, while the
 # PyTorch above brings CUDA 13. These are the two CUDA 12 libraries it needs
 # on an NVIDIA GPU, as its own documentation lists them. They go in their own

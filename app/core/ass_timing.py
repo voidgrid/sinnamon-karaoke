@@ -203,6 +203,114 @@ def parse_line_words(ass_path: str, line_index: int) -> List[AssWord]:
     return words
 
 
+_DRAWING_RE = re.compile(r"\{[^}]*\\p\d")
+
+
+def _line_segments(text: str):
+    """A Dialogue Text split at its {\\k}/{\\kf} tags: (tag_name, duration_cs,
+    word_text, tag_match) per tag. word_text keeps its trailing space and any
+    other override tags; it is "" for the empty tags that wait (the lead-in
+    before the first word, and the gaps between words).
+    """
+    tags = list(_KARAOKE_TAG_RE.finditer(text))
+    out = []
+    for i, m in enumerate(tags):
+        text_end = tags[i + 1].start() if i + 1 < len(tags) else len(text)
+        out.append((m.group(0)[2:-1].rstrip("0123456789"), int(m.group(1)), text[m.end() : text_end], m))
+    return out
+
+
+def parse_timing(ass_path: str) -> List[dict]:
+    """Every sung lyric line with its words, for the timing editor. Skips what
+    karaoke-gen draws that is not lyrics: the countdown dots (ASS drawing
+    commands) and the "INTRO"/"OUTRO" section markers.
+
+    A line's Start is when it appears on screen, not when it is sung. Empty
+    {\\k} tags (the wait before the first word, and gaps between words) are not
+    words: each word gets its own start and end, so gaps are just the time
+    between one word's end and the next one's start.
+    """
+    with open(ass_path, encoding="utf-8") as f:
+        raw_lines = f.readlines()
+
+    result: List[dict] = []
+    dialogue_index = -1
+    for raw in raw_lines:
+        parts = _dialogue_parts(raw)
+        if parts is None:
+            continue
+        dialogue_index += 1
+        if _DRAWING_RE.search(parts[5]):
+            continue
+        plain_text = _ASS_OVERRIDE_TAG_RE.sub("", parts[5]).strip()
+        if not plain_text or plain_text.startswith("\u266a"):
+            continue
+        line_start = _parse_ass_time(parts[2])
+        words = []
+        cumulative_cs = 0
+        for _, dur_cs, word_text, _ in _line_segments(parts[5]):
+            word = _ASS_OVERRIDE_TAG_RE.sub("", word_text).strip()
+            if word:
+                words.append(
+                    {
+                        "word_index": len(words),
+                        "text": word,
+                        "start": line_start + cumulative_cs / 100,
+                        "end": line_start + (cumulative_cs + dur_cs) / 100,
+                    }
+                )
+            cumulative_cs += dur_cs
+        if not words:
+            continue
+        result.append(
+            {
+                "index": dialogue_index,
+                "text": plain_text,
+                "start": line_start,
+                "end": _parse_ass_time(parts[3]),
+                "words": words,
+            }
+        )
+    return result
+
+
+def set_line_timing(
+    ass_path: str, dest_path: str, line_index: int, new_start: float, new_end: float, words: List[dict]
+) -> None:
+    """Sets one line's Start/End and each word's own start and end (absolute
+    seconds, one {"start", "end"} per sung word, in order). The words' tags
+    are rebuilt: an empty {\\k} tag waits through the lead-in and through any
+    gap between one word's end and the next one's start, so a gap only changes
+    the colouring as the line is sung. Only this Dialogue line changes.
+    """
+    with open(ass_path, encoding="utf-8") as f:
+        raw_lines = f.readlines()
+    line_no, parts = _find_dialogue_parts(raw_lines, line_index)
+
+    segments = _line_segments(parts[5])
+    real = [(name, text) for name, _, text, _ in segments if _ASS_OVERRIDE_TAG_RE.sub("", text).strip()]
+    if len(real) != len(words):
+        raise ValueError(f"Expected {len(real)} words, got {len(words)}")
+
+    new_start = max(0.0, new_start)
+    cursor = 0
+    out = parts[5][: segments[0][3].start()]
+    for (name, text), w in zip(real, words):
+        s_cs = max(cursor, round((w["start"] - new_start) * 100))
+        e_cs = max(s_cs, round((w["end"] - new_start) * 100))
+        if s_cs > cursor:
+            out += "{\\k%d}" % (s_cs - cursor)
+        out += "{\\%s%d}%s" % (name, e_cs - s_cs, text)
+        cursor = e_cs
+    parts[5] = out
+    parts[2] = _format_ass_time(new_start)
+    parts[3] = _format_ass_time(max(new_end, new_start + cursor / 100))
+    raw_lines[line_no] = "Dialogue:" + ",".join(parts)
+
+    with open(dest_path, "w", encoding="utf-8") as f:
+        f.writelines(raw_lines)
+
+
 def set_line_word_boundaries(ass_path: str, dest_path: str, line_index: int, boundaries_cs: List[int]) -> None:
     """Rewrites the {\\k}/{\\kf} tag durations for one line directly from an
     explicit list of boundaries (length = word count + 1, in centiseconds

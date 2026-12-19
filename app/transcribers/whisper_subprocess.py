@@ -61,6 +61,7 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
         audio_override: Optional[str] = None,
         logger: Optional[logging.Logger] = None,
         engine: str = "faster-whisper",
+        align_text: str = "",
     ):
         super().__init__(cache_dir=cache_dir, logger=logger)
         if engine not in WORKERS:
@@ -71,6 +72,9 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
         self.initial_prompt = build_prompt(lyrics_text)
         self.cuda_libs_dir = cuda_libs_dir
         self.audio_override = audio_override
+        # The pasted lyrics, to be aligned to the audio instead of
+        # transcribing it (faster-whisper engine only; see fw_worker.py).
+        self.align_text = align_text if engine == "faster-whisper" else ""
 
     def get_name(self) -> str:
         return "FasterWhisper" if self.engine == "faster-whisper" else "TorchWhisper"
@@ -84,7 +88,7 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
         or the model changed. Fold both in.
         """
         audio_hash = super()._get_file_hash(filepath)
-        extra = f"{self.engine}\n{self.model_size}\n{self.initial_prompt}".encode("utf-8")
+        extra = f"{self.engine}\n{self.model_size}\n{self.initial_prompt}\nalign:{self.align_text}".encode("utf-8")
         return hashlib.md5(audio_hash.encode("ascii") + extra).hexdigest()
 
     def _worker_env(self) -> Dict[str, str]:
@@ -111,6 +115,7 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
             "device": "auto" if self.device not in ("cuda", "cpu", "xpu") else self.device,
             "download_root": os.path.join(str(self.cache_dir), f"{self.engine}-models"),
             "initial_prompt": self.initial_prompt or None,
+            "align_text": self.align_text or None,
         }
         with tempfile.TemporaryDirectory(prefix="fw-", dir=str(self.cache_dir)) as work:
             request_path = os.path.join(work, "request.json")
@@ -132,7 +137,8 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
                 result = json.load(f)
 
         self.logger.info(
-            f"{self.engine}: done on {result.get('device')} ({result.get('compute_type')}), "
+            f"{self.engine}: {result.get('method', 'transcribed')} on {result.get('device')} "
+            f"({result.get('compute_type')}), "
             f"{sum(len(s['words']) for s in result['segments'])} words"
         )
         return result

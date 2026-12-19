@@ -18,15 +18,17 @@ from app.core.ass_timing import (
     ass_to_lrc,
     parse_ass_lines,
     rescale_line,
+    set_line_timing,
     set_line_word_boundaries,
     shift_ass_file,
 )
-from app.core.finalize import finalize
+from app.core.finalize import make_cdg_zip
 from app.core.jobs import JobManager
 from app.core.reference_first_corrector import ReferenceFirstCorrector, build_correct_lyrics_override
 from app.core.screens import generate_title_and_end_screens
 from app.core.separation import separate_audio
 from app.core.vaapi import enable_vaapi_for_lyrics_video
+from app.core.video_master import build_picture, mux_variant
 from app.core.youtube import download_youtube_audio
 from app.transcribers import build_transcribers
 
@@ -42,7 +44,6 @@ JOB_META_FILENAME = "job_meta.json"
 STEM_VIDEO_VARIANTS = {
     "audio_vocals_only": "vocals_only",
     "audio_lead_vocals_only": "lead_vocals_only",
-    "audio_backing_vocals_only": "backing_vocals_no_music",
 }
 
 
@@ -150,6 +151,14 @@ def _write_job_meta(cache_job_dir: str, **fields) -> None:
         json.dump(existing, f, indent=2)
 
 
+def _read_job_meta(cache_job_dir: str) -> dict:
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    if not os.path.isfile(meta_path):
+        return {}
+    with open(meta_path) as f:
+        return json.load(f)
+
+
 def _finalize_and_export(
     job_id: str,
     job_manager: JobManager,
@@ -186,6 +195,10 @@ def _finalize_and_export(
 
     want_mp4 = output_format in ("mp4", "both")
     want_cdg = output_format in ("cdg", "both")
+    # Chosen when the job was created and kept in job_meta.json, so a reprocess,
+    # realign or regenerate makes the same sizes. Jobs from before the choice
+    # existed made both.
+    resolution = _read_job_meta(cache_job_dir).get("output_resolution", "both")
 
     if want_mp4:
         finalize_jobs = [("with_vocals", audio_filepath)]
@@ -221,42 +234,57 @@ def _finalize_and_export(
         cdg_variant_key = "cdg_only"
 
     outputs: Dict[str, str] = {}
-    # (Karaoke).lrc is only strictly required by KaraokeFinalise for the CDG
-    # variant (enable_cdg=True reads it for timing) - included unconditionally
-    # anyway, harmless to have present for the others too.
+
+    # The picture (title screen, lyrics video, end screen) is the same for
+    # every variant, so it is encoded once and each variant only gets its own
+    # audio. See app/core/video_master.py.
+    picture_4k = picture_720p = None
+    if want_mp4:
+        picture_4k = os.path.join(cache_job_dir, f"{base_name} (Picture 4k).mp4") if resolution != "720p" else None
+        picture_720p = os.path.join(cache_job_dir, f"{base_name} (Picture 720p).mp4") if resolution != "4k" else None
+        build_picture(
+            logger,
+            title_mov=os.path.join(cache_job_dir, f"{base_name} (Title).mov"),
+            lyrics_video=os.path.join(cache_job_dir, f"{base_name} (With Vocals).mkv"),
+            end_mov=os.path.join(cache_job_dir, f"{base_name} (End).mov"),
+            resolution=resolution,
+            out_4k=picture_4k or "",
+            out_720p=picture_720p or "",
+        )
+
+    # (Karaoke).lrc is only needed by the CDG step.
     shared_suffixes = ["(With Vocals).mkv", "(Title).mov", "(Title).jpg", "(End).mov", "(End).jpg", "(Karaoke).lrc"]
 
     for variant_key, variant_audio in finalize_jobs:
         variant_dir = os.path.join(cache_job_dir, variant_key)
         os.makedirs(variant_dir, exist_ok=True)
-        for suffix in shared_suffixes:
-            src = os.path.join(cache_job_dir, f"{base_name} {suffix}")
-            dst = os.path.join(variant_dir, f"{base_name} {suffix}")
-            if os.path.exists(src) and not os.path.exists(dst):
-                os.link(src, dst)
-
-        is_cdg_variant = want_cdg and variant_key == cdg_variant_key
-        finalize_result = finalize(
-            logger=logger,
-            track_output_dir=variant_dir,
-            selected_instrumental_file=variant_audio,
-            enable_cdg=is_cdg_variant,
-            cdg_styles=styles.get("cdg") if is_cdg_variant else None,
-        )
 
         if want_mp4 and variant_key != "cdg_only":
-            video_name = finalize_result.get("final_video_lossy") or finalize_result.get("final_video")
-            if video_name:
-                outputs[f"video_{variant_key}"] = os.path.join(variant_dir, video_name)
-            # KaraokeFinalise always encodes a 720p variant alongside the 4K
-            # ones as part of the same run - exposing it costs nothing
-            # extra, just a smaller download for quick previews.
-            video_720p_name = finalize_result.get("final_video_720p")
-            if video_720p_name:
-                outputs[f"video_{variant_key}_720p"] = os.path.join(variant_dir, video_720p_name)
+            out_4k = os.path.join(variant_dir, f"{base_name} (Final Karaoke Lossy 4k).mp4")
+            out_720p = os.path.join(variant_dir, f"{base_name} (Final Karaoke Lossy 720p).mp4")
+            mux_variant(
+                logger,
+                title_mov=os.path.join(cache_job_dir, f"{base_name} (Title).mov"),
+                end_mov=os.path.join(cache_job_dir, f"{base_name} (End).mov"),
+                audio=variant_audio,
+                picture_4k=picture_4k,
+                picture_720p=picture_720p,
+                out_4k=out_4k,
+                out_720p=out_720p,
+            )
+            if picture_4k:
+                outputs[f"video_{variant_key}"] = out_4k
+            if picture_720p:
+                outputs[f"video_{variant_key}_720p"] = out_720p
 
-        if is_cdg_variant and finalize_result.get("final_karaoke_cdg_zip"):
-            outputs["cdg_zip"] = os.path.join(variant_dir, finalize_result["final_karaoke_cdg_zip"])
+        if want_cdg and variant_key == cdg_variant_key:
+            for suffix in shared_suffixes:
+                src = os.path.join(cache_job_dir, f"{base_name} {suffix}")
+                dst = os.path.join(variant_dir, f"{base_name} {suffix}")
+                if os.path.exists(src) and not os.path.exists(dst):
+                    os.link(src, dst)
+            cdg_zip = make_cdg_zip(logger, variant_dir, variant_audio, styles.get("cdg"))
+            outputs["cdg_zip"] = os.path.join(variant_dir, cdg_zip)
 
     # Same three tracks, as instant audio-only downloads too (no extra
     # encode cost - these already exist from the separation step). Served
@@ -327,6 +355,9 @@ def run_pipeline(
     start_image_path: Optional[str] = None,
     lyrics_background_image_path: Optional[str] = None,
     end_image_path: Optional[str] = None,
+    intro_seconds: Optional[float] = None,
+    end_seconds: Optional[float] = None,
+    output_resolution: str = "4k",
 ) -> Dict[str, str]:
     """Runs one job end to end: transcription/timing, audio separation into
     the three croonify-style tracks (with vocals / with backing vocals / no
@@ -383,6 +414,13 @@ def run_pipeline(
         )
     if end_image_path:
         styles["end"]["existing_image"] = _normalize_image_to_png(end_image_path, cache_job_dir, "end_image")
+    # Seconds of silence on the title and end screens: those clips are silent
+    # video, so their length is the silence before and after the song.
+    if intro_seconds is not None:
+        styles["intro"]["video_duration"] = intro_seconds
+    if end_seconds is not None:
+        styles["end"]["video_duration"] = end_seconds
+    _write_job_meta(cache_job_dir, output_resolution=output_resolution)
     job_styles_json = os.path.join(cache_job_dir, "styles.json")
     with open(job_styles_json, "w") as f:
         json.dump(styles, f)
@@ -861,6 +899,30 @@ def edit_word_timing(cache_job_name: str, settings: Settings, line_index: int, b
     boundaries_cs = [round((b - line_start) * 100) for b in boundaries]
 
     set_line_word_boundaries(ass_path, ass_path, line_index, boundaries_cs)
+
+
+def edit_lines_timing(cache_job_name: str, settings: Settings, edits: List[dict]) -> None:
+    """Saves the timing editor's changes: for each edited line its Start, End
+    and word boundaries together. The first save keeps a copy of the original
+    .ass; nothing is rendered until regenerate_job().
+    """
+    cache_job_dir = os.path.join(settings.cache_dir, "jobs", cache_job_name)
+    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    if not os.path.isfile(meta_path):
+        raise RuntimeError(f"No editable job found named '{cache_job_name}' (missing {JOB_META_FILENAME})")
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    base_name = meta["base_name"]
+    ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke).ass")
+    original_ass_path = os.path.join(cache_job_dir, f"{base_name} (Karaoke) (Original).ass")
+    if not os.path.isfile(ass_path):
+        raise RuntimeError(f"No cached lyric timing found for '{cache_job_name}' - cannot edit")
+    if not os.path.isfile(original_ass_path):
+        shutil.copy2(ass_path, original_ass_path)
+
+    for edit in edits:
+        set_line_timing(ass_path, ass_path, edit["index"], edit["start"], edit["end"], edit["words"])
 
 
 def regenerate_job(

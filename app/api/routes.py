@@ -12,10 +12,11 @@ from app.config import settings
 from app.core.jobs import job_manager
 from app.core.lyrics_fetch import fetch_lyrics_text
 from app.core.lyrics_providers import search_lyrics
-from app.core.ass_timing import parse_ass_lines, parse_line_words
+from app.core.ass_timing import parse_ass_lines, parse_line_words, parse_timing
 from app.core.pipeline import (
     JOB_META_FILENAME,
     edit_line_timing,
+    edit_lines_timing,
     edit_word_timing,
     realign_job,
     regenerate_job,
@@ -127,9 +128,18 @@ async def create_job(
     start_image: Optional[UploadFile] = File(None),
     lyrics_background_image: Optional[UploadFile] = File(None),
     end_image: Optional[UploadFile] = File(None),
+    # Silence before and after the song, as the length of the title and end
+    # screens, and which size of video to make (4K or 720p, not both).
+    intro_seconds: float = Form(3),
+    end_seconds: float = Form(3),
+    output_resolution: str = Form("4k"),
 ):
     if output_format not in ("mp4", "cdg", "both"):
         raise HTTPException(status_code=400, detail="output_format must be 'mp4', 'cdg', or 'both'")
+    if output_resolution not in ("4k", "720p", "both"):
+        raise HTTPException(status_code=400, detail="output_resolution must be '4k', '720p' or 'both'")
+    if not (1 <= intro_seconds <= 60 and 1 <= end_seconds <= 60):
+        raise HTTPException(status_code=400, detail="intro_seconds and end_seconds must be between 1 and 60")
     # Real guard, not just cosmetic - the UI also disables submission while a
     # job is active, but this is what actually prevents a second job from
     # silently queuing behind the first (single worker, see app/core/jobs.py)
@@ -171,6 +181,9 @@ async def create_job(
             start_image_path=start_image_path,
             lyrics_background_image_path=lyrics_background_image_path,
             end_image_path=end_image_path,
+            intro_seconds=intro_seconds,
+            end_seconds=end_seconds,
+            output_resolution=output_resolution,
         ),
     )
 
@@ -338,23 +351,79 @@ def get_line_timings(name: str):
     return parse_ass_lines(ass_path)
 
 
-@router.get("/reprocess/{name}/audio")
-def get_job_audio(name: str):
-    """Serves the cached source audio for the waveform editor to decode
-    client-side. FileResponse supports HTTP Range requests natively, which
-    the browser needs to seek/decode efficiently.
-    """
+_AUDIO_TRACKS = {
+    "mix": lambda meta: meta.get("audio_filepath"),
+    "vocals": lambda meta: (meta.get("stem_audio") or {}).get("audio_vocals_only"),
+    "lead": lambda meta: (meta.get("stem_audio") or {}).get("audio_lead_vocals_only"),
+    "backing": lambda meta: (meta.get("stem_audio") or {}).get("audio_backing_vocals_only"),
+    "instrumental": lambda meta: meta.get("clean_instrumental"),
+}
+
+
+def _read_meta(name: str) -> dict:
     _validate_job_name(name)
-    cache_job_dir = os.path.join(settings.cache_dir, "jobs", name)
-    meta_path = os.path.join(cache_job_dir, JOB_META_FILENAME)
+    meta_path = os.path.join(settings.cache_dir, "jobs", name, JOB_META_FILENAME)
     if not os.path.isfile(meta_path):
         raise HTTPException(status_code=404, detail=f"No job named '{name}'")
     with open(meta_path) as f:
-        meta = json.load(f)
-    audio_filepath = meta["audio_filepath"]
-    if not os.path.isfile(audio_filepath):
-        raise HTTPException(status_code=404, detail=f"No cached audio for '{name}'")
+        return json.load(f)
+
+
+@router.get("/reprocess/{name}/audio")
+def get_job_audio(name: str, track: str = "mix"):
+    """Serves one cached track (the full song by default, or a separated
+    stem) for the timing editor to play and draw. FileResponse supports HTTP
+    Range requests natively, which the browser needs to seek.
+    """
+    meta = _read_meta(name)
+    if track not in _AUDIO_TRACKS:
+        raise HTTPException(status_code=400, detail=f"track must be one of {sorted(_AUDIO_TRACKS)}")
+    audio_filepath = _AUDIO_TRACKS[track](meta)
+    if not audio_filepath or not os.path.isfile(audio_filepath):
+        raise HTTPException(status_code=404, detail=f"No cached '{track}' audio for '{name}'")
     return FileResponse(audio_filepath)
+
+
+@router.get("/reprocess/{name}/timing")
+def get_timing(name: str):
+    """Everything the timing editor needs: the sung lines with their words,
+    and which audio tracks exist.
+    """
+    meta = _read_meta(name)
+    ass_path = os.path.join(settings.cache_dir, "jobs", name, f"{meta['base_name']} (Karaoke).ass")
+    if not os.path.isfile(ass_path):
+        raise HTTPException(status_code=404, detail=f"No cached lyric timing for '{name}'")
+    tracks = [key for key, pick in _AUDIO_TRACKS.items() if (p := pick(meta)) and os.path.isfile(p)]
+    return {"tracks": tracks, "lines": parse_timing(ass_path)}
+
+
+class WordEdit(BaseModel):
+    start: float
+    end: float
+
+
+class LineEdit(BaseModel):
+    index: int
+    start: float
+    end: float
+    words: list[WordEdit]
+
+
+class TimingEdits(BaseModel):
+    lines: list[LineEdit]
+
+
+@router.post("/reprocess/{name}/timing")
+def save_timing(name: str, edits: TimingEdits):
+    """Saves the editor's changed lines (Start, End and word boundaries
+    together). Fast and synchronous; POST .../regenerate renders from them.
+    """
+    _read_meta(name)
+    try:
+        edit_lines_timing(cache_job_name=name, settings=settings, edits=[e.model_dump() for e in edits.lines])
+    except (RuntimeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"saved": len(edits.lines)}
 
 
 class LineTimingEdit(BaseModel):

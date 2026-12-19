@@ -284,357 +284,33 @@ async function loadReprocessList() {
   }
 }
 
-// Per-line + per-word waveform alignment editor - explicit user request,
-// 2026-08-16, after watching a live croonify.com walkthrough (see CLAUDE.md
-// "Croonify UX spec"). Unlike the global-offset alignRow above, this fixes
-// individual drifted lines/words without shifting the whole song:
-//  - Line handles (blue): drag a line's start/end against a zoomed waveform
-//    of just that line's audio; word (\k) timings rescale proportionally to
-//    fit the new span server-side (app/core/ass_timing.py:rescale_line).
-//  - Word dividers (amber): drag individual word boundaries within the
-//    line; the last one is deliberately allowed to end short of the line's
-//    own End instead of always filling it, fixing trailing words whose
-//    highlight gets stretched out past when the vocals actually stop
-//    (app/core/ass_timing.py:set_line_word_boundaries) - something the
-//    proportional line-level rescale alone can't fix.
-// No new alignment/anchor-matching machinery - matching the scope the user
-// picked over the fuller croonify-style Resync approach.
-function buildLineAlignmentPanel(job, radioGroup, jobStatusP) {
-  const panel = document.createElement("div");
-  panel.className = "mt-3 border-t border-slate-800 pt-3";
+// Re-renders the videos from the timing saved in the job's cache (after the
+// timing editor, or any other saved edit).
+async function startRegenerate(job, radioGroup, jobStatusP) {
+  const selectedFormat = radioGroup.querySelector("input[type=radio]:checked");
+  const formData = new FormData();
+  formData.set("output_format", selectedFormat ? selectedFormat.value : "mp4");
 
-  const toggleBtn = document.createElement("button");
-  toggleBtn.type = "button";
-  toggleBtn.textContent = "Align lines ▾";
-  toggleBtn.className = "text-sm font-medium text-sky-400 hover:text-sky-300";
+  setJobLock(true);
+  jobStatusP.hidden = false;
+  jobStatusP.textContent = "Regenerating from saved line edits...";
 
-  const body = document.createElement("div");
-  body.hidden = true;
-  body.className = "mt-3 space-y-3";
-
-  const lineList = document.createElement("div");
-  lineList.className = "max-h-40 overflow-y-auto rounded-md border border-slate-800 bg-slate-950 text-sm";
-
-  const canvas = document.createElement("canvas");
-  canvas.width = 640;
-  canvas.height = 100;
-  canvas.className = "w-full rounded-md border border-slate-800 bg-slate-950 cursor-col-resize";
-
-  const editingLabel = document.createElement("p");
-  editingLabel.className = "text-xs text-slate-400";
-  editingLabel.textContent = "Select a line to edit its timing.";
-
-  const controlsRow = document.createElement("div");
-  controlsRow.className = "flex flex-wrap items-center gap-2";
-
-  const playBtn = document.createElement("button");
-  playBtn.type = "button";
-  playBtn.textContent = "Play";
-  playBtn.disabled = true;
-  playBtn.className =
-    "rounded-md bg-slate-800 px-3 py-1.5 text-sm font-medium text-slate-100 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50";
-
-  const saveLineBtn = document.createElement("button");
-  saveLineBtn.type = "button";
-  saveLineBtn.textContent = "Save line";
-  saveLineBtn.disabled = true;
-  saveLineBtn.className =
-    "rounded-md bg-slate-800 px-3 py-1.5 text-sm font-medium text-slate-100 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50";
-
-  // Word-level boundaries (amber dividers on the same canvas) - explicit
-  // user request, 2026-08-16: rescale_line() alone still stretches a line's
-  // *last* word to fill the whole line span proportionally, which looks
-  // identical to the original bug when the vocal actually stops well before
-  // the line's End. Dragging the last divider left of the line's End (blue)
-  // leaves it un-animated instead of crawling across dead air - see
-  // app/core/ass_timing.py:set_line_word_boundaries.
-  const saveWordsBtn = document.createElement("button");
-  saveWordsBtn.type = "button";
-  saveWordsBtn.textContent = "Save words";
-  saveWordsBtn.disabled = true;
-  saveWordsBtn.className =
-    "rounded-md bg-slate-800 px-3 py-1.5 text-sm font-medium text-slate-100 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50";
-
-  const regenerateBtn = document.createElement("button");
-  regenerateBtn.type = "button";
-  regenerateBtn.textContent = "Regenerate video";
-  regenerateBtn.className =
-    "job-action-btn rounded-md bg-sky-500 px-3 py-1.5 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50";
-
-  controlsRow.append(playBtn, saveLineBtn, saveWordsBtn, regenerateBtn);
-  body.append(lineList, canvas, editingLabel, controlsRow);
-  panel.append(toggleBtn, body);
-
-  toggleBtn.addEventListener("click", async () => {
-    body.hidden = !body.hidden;
-    toggleBtn.textContent = `Align lines ${body.hidden ? "▾" : "▴"}`;
-    if (!body.hidden && lineList.children.length === 0) {
-      await loadLines();
-    }
-  });
-
-  let lines = [];
-  let audioBuffer = null;
-  let audioEl = null;
-  let selected = null; // {index, start, end, text}
-  let dragging = null; // "start" | "end" | null
-  const lineRows = [];
-
-  async function loadLines() {
-    editingLabel.textContent = "Loading...";
-    const res = await fetch(`/api/reprocess/${encodeURIComponent(job.name)}/lines`);
-    if (!res.ok) {
-      editingLabel.textContent = `Error loading lines: ${await res.text()}`;
-      return;
-    }
-    lines = await res.json();
-    lineList.innerHTML = "";
-    lineRows.length = 0;
-    for (const line of lines) {
-      const row = document.createElement("div");
-      row.textContent = line.text;
-      row.className = "cursor-pointer px-2 py-1 text-slate-300 hover:bg-slate-800";
-      row.addEventListener("click", () => selectLine(line.index));
-      lineList.appendChild(row);
-      lineRows.push(row);
-    }
-    editingLabel.textContent = "Select a line to edit its timing.";
+  const res = await fetch(`/api/reprocess/${encodeURIComponent(job.name)}/regenerate`, { method: "POST", body: formData });
+  if (!res.ok) {
+    jobStatusP.textContent = `Error: ${await res.text()}`;
+    setJobLock(false);
+    return;
   }
-
-  function highlightRow(index) {
-    lineRows.forEach((row, i) => {
-      row.classList.toggle("bg-slate-800", i === index);
-      row.classList.toggle("text-slate-100", i === index);
-    });
-  }
-
-  let words = [];
-  let wordBoundaries = null; // absolute seconds, length = words.length + 1
-
-  async function selectLine(index) {
-    const line = lines[index];
-    selected = { index: line.index, start: line.start, end: line.end, text: line.text };
-    highlightRow(index);
-    editingLabel.textContent = line.text;
-    playBtn.disabled = false;
-    saveLineBtn.disabled = false;
-    saveWordsBtn.disabled = true;
-    words = [];
-    wordBoundaries = null;
-
-    const res = await fetch(`/api/reprocess/${encodeURIComponent(job.name)}/lines/${line.index}/words`);
-    if (res.ok) {
-      words = await res.json();
-      if (words.length > 0) {
-        wordBoundaries = [words[0].start, ...words.map((w) => w.end)];
-        saveWordsBtn.disabled = false;
-      }
-    }
-
-    ensureAudio().then(draw);
-  }
-
-  async function ensureAudio() {
-    if (!audioEl) {
-      audioEl = new Audio(`/api/reprocess/${encodeURIComponent(job.name)}/audio`);
-    }
-    if (!audioBuffer) {
-      const res = await fetch(`/api/reprocess/${encodeURIComponent(job.name)}/audio`);
-      const arrayBuffer = await res.arrayBuffer();
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-      ctx.close();
-    }
-  }
-
-  function windowBounds() {
-    const pad = Math.max(0.5, (selected.end - selected.start) * 0.5);
-    return { winStart: Math.max(0, selected.start - pad), winEnd: selected.end + pad };
-  }
-
-  function draw() {
-    if (!selected || !audioBuffer) return;
-    const { winStart, winEnd } = windowBounds();
-    const ctx = canvas.getContext("2d");
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.fillStyle = "#020617";
-    ctx.fillRect(0, 0, w, h);
-
-    const sr = audioBuffer.sampleRate;
-    const data = audioBuffer.getChannelData(0);
-    const startSample = Math.max(0, Math.floor(winStart * sr));
-    const endSample = Math.min(data.length, Math.ceil(winEnd * sr));
-    const samplesPerPx = Math.max(1, Math.floor((endSample - startSample) / w));
-    const mid = h / 2;
-    ctx.fillStyle = "#22c55e";
-    for (let x = 0; x < w; x++) {
-      const s0 = startSample + x * samplesPerPx;
-      let min = 0;
-      let max = 0;
-      for (let i = 0; i < samplesPerPx; i++) {
-        const v = data[s0 + i] || 0;
-        if (v < min) min = v;
-        if (v > max) max = v;
-      }
-      ctx.fillRect(x, mid + min * mid, 1, Math.max(1, (max - min) * mid));
-    }
-
-    const xForTime = (t) => ((t - winStart) / (winEnd - winStart)) * w;
-    const x0 = xForTime(selected.start);
-    const x1 = xForTime(selected.end);
-    ctx.fillStyle = "rgba(56, 189, 248, 0.15)";
-    ctx.fillRect(x0, 0, x1 - x0, h);
-    ctx.strokeStyle = "#38bdf8";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(x0, 0);
-    ctx.lineTo(x0, h);
-    ctx.moveTo(x1, 0);
-    ctx.lineTo(x1, h);
-    ctx.stroke();
-
-    // Word dividers - one per word boundary after the first (word 0 always
-    // starts at the line's own Start, already marked by the blue handle
-    // above). The very last one is the "last word end" marker: draggable
-    // independently of the line's own End, left short on purpose to fix
-    // words stretched across dead air after the vocal stops.
-    if (wordBoundaries) {
-      ctx.strokeStyle = "#f59e0b";
-      ctx.lineWidth = 1;
-      for (let i = 1; i < wordBoundaries.length; i++) {
-        const x = xForTime(wordBoundaries[i]);
-        ctx.beginPath();
-        ctx.moveTo(x, h * 0.15);
-        ctx.lineTo(x, h * 0.85);
-        ctx.stroke();
-      }
-    }
-  }
-
-  function timeForX(x) {
-    const { winStart, winEnd } = windowBounds();
-    return winStart + (x / canvas.width) * (winEnd - winStart);
-  }
-
-  canvas.addEventListener("mousedown", (e) => {
-    if (!selected) return;
-    const { winStart, winEnd } = windowBounds();
-    const xForTime = (t) => ((t - winStart) / (winEnd - winStart)) * canvas.width;
-    const x = e.offsetX;
-
-    // Word dividers take priority (finer-grained, drawn on top); the line
-    // start/end handles are the fallback.
-    if (wordBoundaries) {
-      for (let i = 1; i < wordBoundaries.length; i++) {
-        if (Math.abs(x - xForTime(wordBoundaries[i])) <= 6) {
-          dragging = { type: "word", idx: i };
-          return;
-        }
-      }
-    }
-    const x0 = xForTime(selected.start);
-    const x1 = xForTime(selected.end);
-    if (Math.abs(x - x0) <= 8) dragging = { type: "line-start" };
-    else if (Math.abs(x - x1) <= 8) dragging = { type: "line-end" };
-  });
-  canvas.addEventListener("mousemove", (e) => {
-    if (!dragging || !selected) return;
-    const t = timeForX(e.offsetX);
-    if (dragging.type === "line-start") {
-      selected.start = Math.min(t, selected.end - 0.05);
-    } else if (dragging.type === "line-end") {
-      selected.end = Math.max(t, selected.start + 0.05);
-    } else if (dragging.type === "word") {
-      const i = dragging.idx;
-      const lowerBound = wordBoundaries[i - 1] + 0.02;
-      // Every divider but the last must stay before its next neighbor (words
-      // stay contiguous); the last one is free up to the line's own End -
-      // that's what lets it end short, on purpose.
-      const upperBound = i < wordBoundaries.length - 1 ? wordBoundaries[i + 1] - 0.02 : selected.end;
-      wordBoundaries[i] = Math.min(Math.max(t, lowerBound), upperBound);
-    }
-    draw();
-  });
-  window.addEventListener("mouseup", () => {
-    dragging = null;
-  });
-
-  playBtn.addEventListener("click", () => {
-    if (!selected || !audioEl) return;
-    audioEl.currentTime = selected.start;
-    audioEl.play();
-    const onTick = () => {
-      if (audioEl.currentTime >= selected.end) {
-        audioEl.pause();
-        audioEl.removeEventListener("timeupdate", onTick);
-      }
-    };
-    audioEl.addEventListener("timeupdate", onTick);
-  });
-
-  saveLineBtn.addEventListener("click", async () => {
-    if (!selected) return;
-    saveLineBtn.disabled = true;
-    const res = await fetch(`/api/reprocess/${encodeURIComponent(job.name)}/lines/${selected.index}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ start: selected.start, end: selected.end }),
-    });
-    saveLineBtn.disabled = false;
-    if (!res.ok) {
-      editingLabel.textContent = `Save failed: ${await res.text()}`;
-      return;
-    }
-    lines[selected.index].start = selected.start;
-    lines[selected.index].end = selected.end;
-    editingLabel.textContent = `Saved. ${selected.text}`;
-  });
-
-  saveWordsBtn.addEventListener("click", async () => {
-    if (!selected || !wordBoundaries) return;
-    saveWordsBtn.disabled = true;
-    const res = await fetch(`/api/reprocess/${encodeURIComponent(job.name)}/lines/${selected.index}/words`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ boundaries: wordBoundaries }),
-    });
-    saveWordsBtn.disabled = false;
-    if (!res.ok) {
-      editingLabel.textContent = `Save failed: ${await res.text()}`;
-      return;
-    }
-    editingLabel.textContent = `Saved word timings. ${selected.text}`;
-  });
-
-  regenerateBtn.addEventListener("click", async () => {
-    const selectedFormat = radioGroup.querySelector("input[type=radio]:checked");
-    const formData = new FormData();
-    formData.set("output_format", selectedFormat ? selectedFormat.value : "mp4");
-
-    setJobLock(true);
-    jobStatusP.hidden = false;
-    jobStatusP.textContent = "Regenerating from saved line edits...";
-
-    const res = await fetch(`/api/reprocess/${encodeURIComponent(job.name)}/regenerate`, { method: "POST", body: formData });
-    if (!res.ok) {
-      jobStatusP.textContent = `Error: ${await res.text()}`;
-      setJobLock(false);
-      return;
-    }
-    const { job_id } = await res.json();
-    jobStatusP.textContent = "Started - see progress below.";
-    statusSection.hidden = false;
-    downloads.innerHTML = "";
-    videoPreview.hidden = true;
-    videoPreview.removeAttribute("src");
-    previewVersionPicker.hidden = true;
-    previewVersionPicker.innerHTML = "";
-    statusText.textContent = "Regenerating...";
-    watchJob(job_id);
-  });
-
-  return panel;
+  const { job_id } = await res.json();
+  jobStatusP.textContent = "Started - see progress below.";
+  statusSection.hidden = false;
+  downloads.innerHTML = "";
+  videoPreview.hidden = true;
+  videoPreview.removeAttribute("src");
+  previewVersionPicker.hidden = true;
+  previewVersionPicker.innerHTML = "";
+  statusText.textContent = "Regenerating...";
+  watchJob(job_id);
 }
 
 function buildReprocessCard(job) {
@@ -776,7 +452,7 @@ function buildReprocessCard(job) {
   statusP.className = "mt-2 text-sm text-slate-400";
   card.appendChild(statusP);
 
-  card.appendChild(buildLineAlignmentPanel(job, radioGroup, statusP));
+  card.appendChild(buildTimingEditor(job, () => startRegenerate(job, radioGroup, statusP)));
 
   reprocessBtn.addEventListener("click", async () => {
     const selected = radioGroup.querySelector("input[type=radio]:checked");
