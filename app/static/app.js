@@ -183,18 +183,18 @@ lyricsSearchBtn.addEventListener("click", () => {
 });
 
 const OUTPUT_LABELS = {
-  video_with_vocals: "Video - with vocals (best quality)",
-  video_with_vocals_720p: "Video - with vocals (720p, quick preview)",
-  video_backing_vocals: "Video - backing vocals only (best quality)",
-  video_backing_vocals_720p: "Video - backing vocals only (720p, quick preview)",
-  video_no_vocals: "Video - no vocals (best quality)",
-  video_no_vocals_720p: "Video - no vocals (720p, quick preview)",
-  video_vocals_only: "Video - vocals only (best quality)",
-  video_vocals_only_720p: "Video - vocals only (720p, quick preview)",
-  video_lead_vocals_only: "Video - lead vocals only (best quality)",
-  video_lead_vocals_only_720p: "Video - lead vocals only (720p, quick preview)",
-  video_backing_vocals_no_music: "Video - backing vocals only, no music (best quality)",
-  video_backing_vocals_no_music_720p: "Video - backing vocals only, no music (720p, quick preview)",
+  video_with_vocals: "Video - with vocals (4K)",
+  video_with_vocals_720p: "Video - with vocals (720p)",
+  video_backing_vocals: "Video - backing vocals only (4K)",
+  video_backing_vocals_720p: "Video - backing vocals only (720p)",
+  video_no_vocals: "Video - no vocals (4K)",
+  video_no_vocals_720p: "Video - no vocals (720p)",
+  video_vocals_only: "Video - vocals only (4K)",
+  video_vocals_only_720p: "Video - vocals only (720p)",
+  video_lead_vocals_only: "Video - lead vocals only (4K)",
+  video_lead_vocals_only_720p: "Video - lead vocals only (720p)",
+  video_backing_vocals_no_music: "Video - backing vocals only, no music (4K)",
+  video_backing_vocals_no_music_720p: "Video - backing vocals only, no music (720p)",
   cdg_zip: "CDG + MP3 package",
   audio_with_vocals: "Audio - with vocals",
   audio_with_backing_vocals: "Audio - with backing vocals",
@@ -503,11 +503,10 @@ function watchJob(jobId) {
     if (data.status === "completed") {
       setJobLock(false);
       downloads.innerHTML = "";
-      // Video variants now have their own Download button that follows the
-      // preview-picker toggle (see buildPreviewPicker) - only list outputs
-      // that toggle doesn't cover here.
+      // The MP4s (and the CDG zip) are what gets downloaded; the separated
+      // audio is not listed (user, 2026-12-19).
       for (const kind of data.outputs) {
-        if (kind.startsWith("video_")) continue;
+        if (kind.startsWith("audio_")) continue;
         const a = document.createElement("a");
         a.href = `/api/jobs/${jobId}/download/${kind}`;
         a.textContent = `Download: ${OUTPUT_LABELS[kind] || kind}`;

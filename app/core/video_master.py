@@ -19,7 +19,10 @@ from typing import List, Optional
 from app.core.vaapi import find_vaapi_device
 
 _FLAGS = ["-hide_banner", "-nostats", "-loglevel", "error", "-y"]
-_MP4_FLAGS = ["-movflags", "+faststart+frag_keyframe+empty_moov"]
+# Not fragmented: with frag_keyframe+empty_moov no edit list is written, so the
+# B-frame delay leaves the picture starting 0.1 s after the audio and the lyric
+# highlighting runs late.
+_MP4_FLAGS = ["-movflags", "+faststart"]
 _NVENC_UNPROBED = object()
 _nvenc = _NVENC_UNPROBED
 

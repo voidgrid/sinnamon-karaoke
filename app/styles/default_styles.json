@@ -27,6 +27,8 @@
     "ass_name": "Sinnamon",
     "font_size": 190,
     "max_line_length": 44,
+    "max_visible_lines": 7,
+    "top_padding": 0,
     "primary_color": "112, 112, 247, 255",
     "secondary_color": "255, 255, 255, 255",
     "outline_color": "26, 58, 235, 255",

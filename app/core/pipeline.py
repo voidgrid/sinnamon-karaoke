@@ -24,6 +24,7 @@ from app.core.ass_timing import (
 )
 from app.core.finalize import make_cdg_zip
 from app.core.jobs import JobManager
+from app.core.page_layout import install_page_layout
 from app.core.reference_first_corrector import ReferenceFirstCorrector, build_correct_lyrics_override
 from app.core.screens import generate_title_and_end_screens
 from app.core.separation import separate_audio
@@ -375,6 +376,7 @@ def run_pipeline(
     """
     base_name = f"{sanitize_filename(artist)} - {sanitize_filename(title)}"
     enable_vaapi_for_lyrics_video()
+    install_page_layout()
 
     # Working/intermediate files (transcription artifacts, separated stems,
     # title/end screens, per-variant KaraokeFinalise scratch dirs, lossless

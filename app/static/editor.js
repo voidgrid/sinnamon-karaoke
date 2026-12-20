@@ -71,6 +71,23 @@ function buildTimingEditor(job, onRegenerate) {
     instrumental: "Instrumental",
   };
 
+  // Playback speed, to make fast passages easier to time. Only the player is
+  // slowed (pitch is kept); the audio itself and the saved times are unchanged.
+  const speedSelect = document.createElement("select");
+  speedSelect.className = trackSelect.className;
+  speedSelect.title = "Playback speed";
+  for (const [value, label] of [["1", "Full speed"], ["0.5", "½ speed"], ["0.25", "¼ speed"]]) {
+    const o = document.createElement("option");
+    o.value = value;
+    o.textContent = label;
+    speedSelect.appendChild(o);
+  }
+  // defaultPlaybackRate too: loading another track resets playbackRate to it.
+  speedSelect.addEventListener("change", () => {
+    audio.defaultPlaybackRate = audio.playbackRate = Number(speedSelect.value);
+    speedSelect.blur(); // keep Space and S / E for the editor
+  });
+
   const playBtn = btn("Play");
   const timeEl = document.createElement("span");
   timeEl.className = "text-sm tabular-nums text-slate-300";
@@ -83,7 +100,7 @@ function buildTimingEditor(job, onRegenerate) {
   const regenBtn = btn("Regenerate video", true);
   const controls = document.createElement("div");
   controls.className = "flex flex-wrap items-center gap-2";
-  controls.append(trackSelect, playBtn, timeEl, zoomOut, zoomIn, startNow, endNow, saveBtn, regenBtn, closeBtn);
+  controls.append(trackSelect, speedSelect, playBtn, timeEl, zoomOut, zoomIn, startNow, endNow, saveBtn, regenBtn, closeBtn);
 
   const info = document.createElement("span");
   info.className = "text-sm tabular-nums text-sky-300";
@@ -106,6 +123,7 @@ function buildTimingEditor(job, onRegenerate) {
   let viewSpan = 6;
   let selected = null; // {line, word}
   let drag = null; // {line, k}
+  let stopAt = null; // where to pause when playing a single word
   let loaded = false;
   let previewLine = -2;
   let wordEls = [];
@@ -439,11 +457,29 @@ function buildTimingEditor(job, onRegenerate) {
   }
 
   function loop() {
+    if (stopAt !== null && now() >= stopAt) {
+      stopAt = null;
+      audio.pause();
+    }
     refresh();
     if (!audio.paused) requestAnimationFrame(loop);
   }
 
   // ---------- interaction
+  // Plays one word, from its start to its end, then pauses. A word too short to
+  // hear gets a tenth of a second.
+  function playWord(li, wi) {
+    const w = lines[li].words[wi];
+    const wasPaused = audio.paused;
+    selected = { line: li, word: wi };
+    audio.currentTime = w.start;
+    stopAt = Math.max(w.end, w.start + 0.1);
+    if (wasPaused) {
+      audio.play();
+      loop();
+    }
+  }
+
   function hit(x) {
     const t = tOf(x);
     // Edges first (within 6 px, the nearest wins), then the word under the cursor.
@@ -478,7 +514,7 @@ function buildTimingEditor(job, onRegenerate) {
       drag = { ...h.handle, x0: x, decided: !h.handle.alt };
       selected = { line: drag.line, word: drag.word };
     } else if (h.word) {
-      selected = h.word;
+      playWord(h.word.line, h.word.word);
     } else {
       audio.currentTime = Math.max(0, tOf(x));
     }
@@ -552,6 +588,7 @@ function buildTimingEditor(job, onRegenerate) {
   });
 
   function togglePlay() {
+    stopAt = null;
     if (audio.paused) {
       audio.play();
       loop();
@@ -562,6 +599,7 @@ function buildTimingEditor(job, onRegenerate) {
   playBtn.addEventListener("click", togglePlay);
   audio.addEventListener("play", () => (playBtn.textContent = "Pause"));
   audio.addEventListener("pause", () => {
+    stopAt = null;
     playBtn.textContent = "Play";
     refresh();
   });
@@ -659,6 +697,12 @@ function buildTimingEditor(job, onRegenerate) {
         const sp = document.createElement("span");
         sp.textContent = w.text;
         sp.style.cssText = "padding:0 2px;border-radius:3px";
+        sp.title = "Play this word";
+        sp.addEventListener("click", (e) => {
+          e.stopPropagation(); // not the row's "jump to this line"
+          setView(w.start - viewSpan * 0.2, viewSpan);
+          playWord(li, wi);
+        });
         txt.append(sp, wi < l.words.length - 1 ? " " : "");
       });
       const tm = document.createElement("span");
