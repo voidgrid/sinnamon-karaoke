@@ -226,6 +226,25 @@ def _validate_job_name(name: str) -> None:
         raise HTTPException(status_code=400, detail="Invalid job name")
 
 
+def _finished_files(name: str) -> list:
+    """The videos and CDG zips in a job's output directory."""
+    out_dir = os.path.join(settings.output_dir, name)
+    if not os.path.isdir(out_dir):
+        return []
+    return sorted(f for f in os.listdir(out_dir) if f.lower().endswith((".mp4", ".zip")))
+
+
+@router.get("/reprocess/{name}/files/{filename}")
+def download_finished_file(name: str, filename: str):
+    """A finished file by name. Unlike /jobs/{id}/download/{kind}, which
+    forgets everything on a restart, this reads what is on disk.
+    """
+    _validate_job_name(name)
+    if filename not in _finished_files(name):
+        raise HTTPException(status_code=404, detail=f"No finished file '{filename}' for '{name}'")
+    return FileResponse(os.path.join(settings.output_dir, name, filename), filename=filename)
+
+
 @router.get("/reprocess")
 def list_reprocessable_jobs():
     """Lists jobs that kept their cache directory (see app/core/pipeline.py
@@ -254,6 +273,7 @@ def list_reprocessable_jobs():
                 "offset_seconds": meta.get("offset_seconds", 0),
                 "realigned_at": meta.get("realigned_at"),
                 "has_output": os.path.isdir(os.path.join(settings.output_dir, name)),
+                "files": _finished_files(name),
             }
         )
     return results

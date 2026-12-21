@@ -37,7 +37,7 @@ def _pick_engine(settings: Settings) -> Optional[str]:
 
 
 def build_transcribers(
-    settings: Settings, lyrics_text: str, audio_override: Optional[str] = None
+    settings: Settings, lyrics_text: str, audio_override: Optional[str] = None, align_audio: Optional[str] = None
 ) -> Optional[Dict[str, dict]]:
     """Picks the transcription engine for one job (see _pick_engine).
 
@@ -45,7 +45,8 @@ def build_transcribers(
     local Whisper.
 
     audio_override is the file Whisper should listen to when that is not the
-    track the video is rendered against (an isolated vocal stem).
+    track the video is rendered against (an isolated vocal stem). align_audio
+    is the stem the pasted lyrics are aligned to (all vocals, lead and backing).
 
     Whatever this returns must match LyricsTranscriber's internal shape,
     {"name": {"instance": BaseTranscriber(...), "priority": int}}, not bare
@@ -66,14 +67,14 @@ def build_transcribers(
     # same words heard in the same places, spelled the way the lyrics spell
     # them, and more of them matched.
     use_prompt = settings.whisper_prompt == "lyrics" and audio_override is not None
-    # Aligning the pasted lyrics to the vocal stem (stable-ts) beats
-    # transcribing and matching. Only on an isolated stem, with lyrics, and
-    # when stable-ts is installed; otherwise the plain transcription runs.
+    # Aligning the pasted lyrics to the vocals (ctc_worker.py) beats
+    # transcribing and matching. Only on an isolated stem and with lyrics;
+    # otherwise, or if it fails, the engine above runs.
     align = (
         settings.whisper_align == "on"
-        and audio_override is not None
+        and align_audio is not None
         and bool(lyrics_text.strip())
-        and importlib.util.find_spec("stable_whisper") is not None
+        and importlib.util.find_spec("torchaudio") is not None
     )
 
     transcriber = SubprocessWhisperTranscriber(
@@ -86,5 +87,6 @@ def build_transcribers(
         logger=logging.getLogger("sinnamon_karaoke.transcription"),
         engine=engine,
         align_text=lyrics_text if align else "",
+        align_audio=align_audio if align else None,
     )
     return {engine.replace("-", "_"): {"instance": transcriber, "priority": 1}}

@@ -1,4 +1,5 @@
 import os
+import shutil
 from typing import Any, Dict, Optional
 
 import torch
@@ -32,13 +33,38 @@ def _enable_intel_gpu_for_separation() -> None:
     Separator.setup_torch_device = setup_torch_device
 
 
+# Kim's MelBand RoFormer: chosen by ear over BS-RoFormer 1297, which took
+# instruments out along with the voice (user, 2026-12-20).
+CLEAN_INSTRUMENTAL_MODEL = "vocals_mel_band_roformer.ckpt"
+
+
+def _separate_clean_instrumental(self, separator, audio_file, artist_title, track_output_dir, stems_dir):
+    """karaoke-gen's own method looks for "(Vocals)" and "(Instrumental)" in
+    the output names; Kim's model writes "(vocals)" and "(other)".
+    """
+    name = f"(Instrumental {self.clean_instrumental_model}).{self.lossless_output_format}"
+    instrumental_path = os.path.join(track_output_dir, f"{artist_title} {name}")
+    vocals_path = os.path.join(
+        stems_dir, f"{artist_title} (Vocals {self.clean_instrumental_model}).{self.lossless_output_format}"
+    )
+    if not (self._file_exists(instrumental_path) and self._file_exists(vocals_path)):
+        separator.load_model(model_filename=self.clean_instrumental_model)
+        for file in separator.separate(audio_file):
+            tag = os.path.basename(file).lower()
+            if "(vocals)" in tag:
+                shutil.move(file, vocals_path)
+            elif "(instrumental)" in tag or "(other)" in tag:
+                shutil.move(file, instrumental_path)
+    found = {"vocals": vocals_path, "instrumental": instrumental_path}
+    return {stem: path for stem, path in found.items() if os.path.isfile(path)}
+
+
 def separate_audio(
     logger, cache_dir: str, audio_filepath: str, base_name: str, track_output_dir: str
 ) -> Dict[str, Any]:
     """Separates uploaded audio into the croonify-style three tracks.
 
-    Runs the same default models as karaoke-gen's own CLI (verified against
-    audio_processor.py / pipeline/stages/separation.py defaults):
+    The tracks, after karaoke-gen's own defaults apart from the first model:
     - clean_instrumental: vocals fully removed ("no vocals" track)
     - backing_vocals + combined_instrumentals: instrumental + backing/harmony
       vocals mixed back in ("with backing vocals" track)
@@ -49,13 +75,15 @@ def separate_audio(
     drums/bass/guitar stems, and skipping it avoids an extra htdemucs pass.
     """
     _enable_intel_gpu_for_separation()
+    # Checked against karaoke-gen 0.296.0, like the other overrides.
+    AudioProcessor._separate_clean_instrumental = _separate_clean_instrumental
     processor = AudioProcessor(
         logger=logger,
         log_level=logger.level,
         log_formatter=None,
         model_file_dir=os.path.join(cache_dir, "audio-separator-models"),
         lossless_output_format="flac",
-        clean_instrumental_model="model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+        clean_instrumental_model=CLEAN_INSTRUMENTAL_MODEL,
         backing_vocals_models=["mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"],
         other_stems_models=[],
         ffmpeg_base_command="ffmpeg -y -hide_banner -nostats -loglevel error",

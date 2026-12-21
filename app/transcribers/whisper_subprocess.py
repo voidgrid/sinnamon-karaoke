@@ -62,6 +62,7 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
         logger: Optional[logging.Logger] = None,
         engine: str = "faster-whisper",
         align_text: str = "",
+        align_audio: Optional[str] = None,
     ):
         super().__init__(cache_dir=cache_dir, logger=logger)
         if engine not in WORKERS:
@@ -72,9 +73,10 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
         self.initial_prompt = build_prompt(lyrics_text)
         self.cuda_libs_dir = cuda_libs_dir
         self.audio_override = audio_override
-        # The pasted lyrics, to be aligned to the audio instead of
-        # transcribing it (faster-whisper engine only; see fw_worker.py).
-        self.align_text = align_text if engine == "faster-whisper" else ""
+        # The pasted lyrics and the vocal stem to time them against (see
+        # ctc_worker.py). If that fails, the engine runs instead.
+        self.align_text = align_text
+        self.align_audio = align_audio
 
     def get_name(self) -> str:
         return "FasterWhisper" if self.engine == "faster-whisper" else "TorchWhisper"
@@ -88,7 +90,9 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
         or the model changed. Fold both in.
         """
         audio_hash = super()._get_file_hash(filepath)
-        extra = f"{self.engine}\n{self.model_size}\n{self.initial_prompt}\nalign:{self.align_text}".encode("utf-8")
+        extra = (
+            f"{self.engine}\n{self.model_size}\n{self.initial_prompt}\nctc:{self.align_audio}\n{self.align_text}"
+        ).encode("utf-8")
         return hashlib.md5(audio_hash.encode("ascii") + extra).hexdigest()
 
     def _worker_env(self) -> Dict[str, str]:
@@ -105,15 +109,27 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
         return env
 
     def _perform_transcription(self, audio_filepath: str) -> Dict[str, Any]:
+        if self.align_text and self.align_audio:
+            try:
+                return self._run_worker(
+                    "app.transcribers.ctc_worker", self.align_audio, "ctc-models", dict(os.environ)
+                )
+            except TranscriptionError as e:
+                self.logger.warning(f"CTC alignment failed, using {self.engine} instead: {e}")
+        return self._run_worker(
+            WORKERS[self.engine], audio_filepath, f"{self.engine}-models", self._worker_env()
+        )
+
+    def _run_worker(self, module: str, audio_filepath: str, models_dir: str, env: Dict[str, str]) -> Dict[str, Any]:
         self.logger.info(
-            f"{self.engine}: model '{self.model_size}', device '{self.device}', "
-            f"prompt of {len(self.initial_prompt.split())} words, audio {audio_filepath}"
+            f"{module}: device '{self.device}', prompt of {len(self.initial_prompt.split())} words, "
+            f"audio {audio_filepath}"
         )
         request = {
             "audio_path": audio_filepath,
             "model_size": self.model_size,
             "device": "auto" if self.device not in ("cuda", "cpu", "xpu") else self.device,
-            "download_root": os.path.join(str(self.cache_dir), f"{self.engine}-models"),
+            "download_root": os.path.join(str(self.cache_dir), models_dir),
             "initial_prompt": self.initial_prompt or None,
             "align_text": self.align_text or None,
         }
@@ -124,20 +140,20 @@ class SubprocessWhisperTranscriber(BaseTranscriber):
                 json.dump(request, f)
 
             proc = subprocess.run(
-                [sys.executable, "-m", WORKERS[self.engine], request_path, result_path],
-                env=self._worker_env(),
+                [sys.executable, "-m", module, request_path, result_path],
+                env=env,
                 cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                 capture_output=True,
                 text=True,
             )
             if proc.returncode != 0 or not os.path.isfile(result_path):
                 tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
-                raise TranscriptionError(f"{self.engine} failed (exit {proc.returncode}): {tail}")
+                raise TranscriptionError(f"{module} failed (exit {proc.returncode}): {tail}")
             with open(result_path, encoding="utf-8") as f:
                 result = json.load(f)
 
         self.logger.info(
-            f"{self.engine}: {result.get('method', 'transcribed')} on {result.get('device')} "
+            f"{module}: {result.get('method', 'transcribed')} on {result.get('device')} "
             f"({result.get('compute_type')}), "
             f"{sum(len(s['words']) for s in result['segments'])} words"
         )

@@ -352,6 +352,21 @@ function buildReprocessCard(job) {
   header.append(info, deleteBtn);
   card.appendChild(header);
 
+  if (job.files && job.files.length) {
+    const links = document.createElement("div");
+    links.className = "mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm";
+    for (const file of job.files) {
+      const a = document.createElement("a");
+      a.href = `/api/reprocess/${encodeURIComponent(job.name)}/files/${encodeURIComponent(file)}`;
+      // "Artist - Title (No Vocals 720p).mp4" shows as "No Vocals 720p".
+      const variant = file.startsWith(`${job.name} (`) && file.endsWith(").mp4");
+      a.textContent = `Download: ${variant ? file.slice(job.name.length + 2, -5) : file}`;
+      a.className = "text-sky-400 hover:text-sky-300";
+      links.appendChild(a);
+    }
+    card.appendChild(links);
+  }
+
   const controls = document.createElement("div");
   controls.className = "mt-3 flex flex-wrap items-center gap-3";
 

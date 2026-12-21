@@ -34,8 +34,8 @@ class Settings:
     # "lyrics" passes the opening of the pasted lyrics to faster-whisper as
     # its prompt; "none" does not. Only ever applied when Whisper is listening
     # to a vocal stem - see app/transcribers/__init__.py for why.
-    # "on" aligns the pasted lyrics to the vocal stem with stable-ts instead of
-    # transcribing and matching; "off" always transcribes. See fw_worker.py.
+    # "on" aligns the pasted lyrics to the vocal stem (CTC, ctc_worker.py)
+    # instead of transcribing and matching; "off" always transcribes.
     whisper_align: str = field(default_factory=lambda: os.getenv("WHISPER_ALIGN", "on"))
     whisper_prompt: str = field(default_factory=lambda: os.getenv("WHISPER_PROMPT", "lyrics"))
     # Where the CUDA 12 cuBLAS/cuDNN that faster-whisper needs on an NVIDIA GPU

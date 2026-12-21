@@ -9,6 +9,9 @@ Where it ends is chosen from the timing: as much warning as possible before the
 next page's first word (at least WANTED_WARNING), then fewer very short pages,
 then fewer page turns. A page never runs across an instrumental break.
 
+Blank lines in the pasted lyrics mark verses (user, 2026-12-20). A page then
+never runs across one, and a verse too long for a page is split evenly.
+
 This overrides two karaoke-gen methods at run time, like the other overrides
 (checked against karaoke-gen 0.296.0).
 """
@@ -24,9 +27,59 @@ SHORT_PAGE = 3  # pages with fewer lines than this are avoided
 TURN_DELAY = 0.3  # after the last word, when there is room for it
 LEAD_SECONDS = 5.0  # how early a page appears after a long silence
 
+# Word positions where verses start, and the word count, for the job being
+# rendered (one job runs at a time).
+_verses = (frozenset(), 0)
 
-def split_pages(segments, max_lines, instrumental_times):
-    """`segments` (in singing order) as a list of pages."""
+
+def set_verses(lyrics_text: str) -> None:
+    """Remembers where the blank lines of the pasted lyrics fall."""
+    global _verses
+    starts, count, blank = set(), 0, False
+    for line in lyrics_text.splitlines():
+        words = line.split()
+        if not words:
+            blank = count > 0
+            continue
+        if blank:
+            starts.add(count)
+            blank = False
+        count += len(words)
+    _verses = (frozenset(starts), count)
+
+
+def _verse_start_segments(segments):
+    """Which segments open a verse. Counted in words, because long lines reach
+    the layout already split in two.
+    """
+    starts, total = _verses
+    if not starts or sum(len(s.words) for s in segments) != total:
+        return frozenset()
+    found, at = set(), 0
+    for i, segment in enumerate(segments):
+        if any(at <= start < at + len(segment.words) for start in starts):
+            found.add(i)
+        at += len(segment.words)
+    return frozenset(found)
+
+
+def _even_pages(segments, max_lines):
+    """One stretch of a verse as the fewest pages, of as equal length as possible."""
+    pages = -(-len(segments) // max_lines)
+    size, longer = divmod(len(segments), pages)
+    out, at = [], 0
+    for n in range(pages):
+        step = size + (1 if n < longer else 0)
+        out.append(segments[at : at + step])
+        at += step
+    return out
+
+
+def split_pages(segments, max_lines, instrumental_times, verse_starts=frozenset()):
+    """`segments` (in singing order) as a list of pages. `verse_starts` are the
+    positions of the segments that open a verse; without any, pages are chosen
+    from the timing alone.
+    """
     count = len(segments)
 
     def must_break(i):  # between segments i - 1 and i
@@ -34,6 +87,10 @@ def split_pages(segments, max_lines, instrumental_times):
         if after - before > BREAK_SECONDS:
             return True
         return any(before <= start and after >= end for start, end in instrumental_times)
+
+    if verse_starts:
+        cuts = [0] + [i for i in range(1, count) if i in verse_starts or must_break(i)] + [count]
+        return [page for a, b in zip(cuts, cuts[1:]) if b > a for page in _even_pages(segments[a:b], max_lines)]
 
     # best[i]: ((missing warning, penalty), end of the page starting at i)
     best = [((0.0, 0), count)] * (count + 1)
@@ -58,7 +115,9 @@ def split_pages(segments, max_lines, instrumental_times):
 
 def _create_lyric_screens(self, segments, instrumental_times):
     sung = [s for s in segments if not self._is_in_instrumental_section(s, instrumental_times)]
-    pages = split_pages(sung, self.config.max_visible_lines, instrumental_times)
+    opening = {id(segments[i]) for i in _verse_start_segments(segments)}
+    verse_starts = {i for i, s in enumerate(sung) if id(s) in opening}
+    pages = split_pages(sung, self.config.max_visible_lines, instrumental_times, verse_starts)
     screens = []
     for number, page in enumerate(pages):
         screen = LyricsScreen(

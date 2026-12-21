@@ -24,7 +24,7 @@ from app.core.ass_timing import (
 )
 from app.core.finalize import make_cdg_zip
 from app.core.jobs import JobManager
-from app.core.page_layout import install_page_layout
+from app.core.page_layout import install_page_layout, set_verses
 from app.core.reference_first_corrector import ReferenceFirstCorrector, build_correct_lyrics_override
 from app.core.screens import generate_title_and_end_screens
 from app.core.separation import separate_audio
@@ -377,6 +377,7 @@ def run_pipeline(
     base_name = f"{sanitize_filename(artist)} - {sanitize_filename(title)}"
     enable_vaapi_for_lyrics_video()
     install_page_layout()
+    set_verses(lyrics_text)
 
     # Working/intermediate files (transcription artifacts, separated stems,
     # title/end screens, per-variant KaraokeFinalise scratch dirs, lossless
@@ -515,7 +516,14 @@ def run_pipeline(
     }
     # faster-whisper prompted with the pasted lyrics, or None to fall back to
     # karaoke-gen's own local Whisper (configured by transcriber_config above).
-    transcribers = build_transcribers(settings, lyrics_text, audio_override=whisper_audio_override)
+    # Alignment listens to all the vocals: the lead/backing split moves group
+    # choruses out of the lead stem, which squashed them.
+    transcribers = build_transcribers(
+        settings,
+        lyrics_text,
+        audio_override=whisper_audio_override,
+        align_audio=stem_audio.get("audio_vocals_only"),
+    )
 
     job_manager.set_stage(job_id, "transcribing")
     controller = LyricsTranscriber(

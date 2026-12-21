@@ -6,6 +6,10 @@ from karaoke_gen.lyrics_transcriber.correction.anchor_sequence import AnchorSequ
 from karaoke_gen.lyrics_transcriber.types import CorrectionResult, LyricsData, LyricsSegment, TranscriptionResult, Word
 
 
+def _bare(word: str) -> str:
+    return "".join(ch for ch in word.lower() if ch.isalnum())
+
+
 def _interpolate_missing_times(
     ordered_word_ids: List[str],
     timing: Dict[str, Tuple[float, float]],
@@ -179,7 +183,14 @@ class ReferenceFirstCorrector:
         trans_words_by_id: Dict[str, Word] = {w.id: w for seg in primary_transcription.segments for w in seg.words}
 
         timing: Dict[str, Tuple[float, float]] = {}
-        for scored in anchor_sequences:
+        # Aligned lyrics come back as exactly the pasted words, so each takes
+        # its own time. Anchor matching could tie repeated lines wrongly.
+        heard = [w for seg in primary_transcription.segments for w in seg.words]
+        pasted = [w for seg in ref_data.segments for w in seg.words]
+        one_to_one = [_bare(w.text) for w in heard] == [_bare(w.text) for w in pasted]
+        if one_to_one:
+            timing = {ref.id: (w.start_time, w.end_time) for ref, w in zip(pasted, heard)}
+        for scored in [] if one_to_one else anchor_sequences:
             anchor = scored.anchor
             ref_ids = anchor.reference_word_ids.get(source_name, [])
             trans_ids = anchor.transcribed_word_ids
