@@ -8,9 +8,7 @@ const downloads = document.getElementById("downloads");
 
 // croonify-style "listen to all three versions" (explicit user request,
 // 2026-08-15) - one button per variant that actually exists in this job's
-// outputs, switching the same <video> element's src. Always prefers the
-// 720p file for the picker (fast to load/seek over LAN); falls back to the
-// best-quality one if a variant only has that.
+// outputs, switching the same <video> element's src.
 const PREVIEW_VARIANTS = [
   { key: "with_vocals", label: "With Vocals" },
   { key: "backing_vocals", label: "Backing Vocals Only" },
@@ -23,7 +21,7 @@ const PREVIEW_VARIANTS = [
 function buildPreviewPicker(jobId, outputs) {
   previewVersionPicker.innerHTML = "";
   const available = PREVIEW_VARIANTS.filter(
-    ({ key }) => outputs.includes(`video_${key}_720p`) || outputs.includes(`video_${key}`)
+    ({ key }) => outputs.includes(`video_${key}_720p`)
   );
   if (available.length === 0) {
     previewVersionPicker.hidden = true;
@@ -45,13 +43,10 @@ function buildPreviewPicker(jobId, outputs) {
 
   const buttons = [];
   const selectVariant = (key) => {
-    const previewKind = outputs.includes(`video_${key}_720p`) ? `video_${key}_720p` : `video_${key}`;
-    videoPreview.src = `/api/jobs/${jobId}/download/${previewKind}`;
+    const url = `/api/jobs/${jobId}/download/video_${key}_720p`;
+    videoPreview.src = url;
     videoPreview.hidden = false;
-    // Download always targets the best-quality file for the selected
-    // variant, even if the preview itself plays the 720p one.
-    const downloadKind = outputs.includes(`video_${key}`) ? `video_${key}` : previewKind;
-    downloadBtn.href = `/api/jobs/${jobId}/download/${downloadKind}`;
+    downloadBtn.href = url;
     for (const btn of buttons) {
       const isActive = btn.dataset.key === key;
       btn.classList.toggle("bg-sky-500", isActive);
@@ -183,18 +178,12 @@ lyricsSearchBtn.addEventListener("click", () => {
 });
 
 const OUTPUT_LABELS = {
-  video_with_vocals: "Video - with vocals (4K)",
-  video_with_vocals_720p: "Video - with vocals (720p)",
-  video_backing_vocals: "Video - backing vocals only (4K)",
-  video_backing_vocals_720p: "Video - backing vocals only (720p)",
-  video_no_vocals: "Video - no vocals (4K)",
-  video_no_vocals_720p: "Video - no vocals (720p)",
-  video_vocals_only: "Video - vocals only (4K)",
-  video_vocals_only_720p: "Video - vocals only (720p)",
-  video_lead_vocals_only: "Video - lead vocals only (4K)",
-  video_lead_vocals_only_720p: "Video - lead vocals only (720p)",
-  video_backing_vocals_no_music: "Video - backing vocals only, no music (4K)",
-  video_backing_vocals_no_music_720p: "Video - backing vocals only, no music (720p)",
+  video_with_vocals_720p: "Video - with vocals",
+  video_backing_vocals_720p: "Video - backing vocals only",
+  video_no_vocals_720p: "Video - no vocals",
+  video_vocals_only_720p: "Video - vocals only",
+  video_lead_vocals_only_720p: "Video - lead vocals only",
+  video_backing_vocals_no_music_720p: "Video - backing vocals only, no music",
   cdg_zip: "CDG + MP3 package",
   audio_with_vocals: "Audio - with vocals",
   audio_with_backing_vocals: "Audio - with backing vocals",

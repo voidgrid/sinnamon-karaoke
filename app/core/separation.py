@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional
 
 import torch
 from audio_separator.separator import Separator
-from karaoke_gen.audio_processor import AudioProcessor
+from karaoke_gen.audio_processor import AudioProcessor, _separator_kwargs
 
 
 def _enable_intel_gpu_for_separation() -> None:
@@ -33,28 +33,50 @@ def _enable_intel_gpu_for_separation() -> None:
     Separator.setup_torch_device = setup_torch_device
 
 
-# Kim's MelBand RoFormer: chosen by ear over BS-RoFormer 1297, which took
-# instruments out along with the voice (user, 2026-12-20).
-CLEAN_INSTRUMENTAL_MODEL = "vocals_mel_band_roformer.ckpt"
+# Chosen by ear (user, 2026-12-23): audio-separator's ensemble presets beat the
+# single models used before, for the instrumental (two models, max spectrum)
+# and for the lead/backing split (three models, averaged).
+INSTRUMENTAL_PRESET = "instrumental_balanced"
+KARAOKE_PRESET = "karaoke"
+# Still used for the isolated vocals, which the lyrics are aligned to and the
+# lead/backing split starts from. The instrumental ensemble is not made for that.
+VOCALS_MODEL = "vocals_mel_band_roformer.ckpt"
 
 
 def _separate_clean_instrumental(self, separator, audio_file, artist_title, track_output_dir, stems_dir):
-    """karaoke-gen's own method looks for "(Vocals)" and "(Instrumental)" in
-    the output names; Kim's model writes "(vocals)" and "(other)".
+    """Vocals from VOCALS_MODEL, instrumental from INSTRUMENTAL_PRESET.
+
+    karaoke-gen's own preset option would take both from the ensemble.
     """
-    name = f"(Instrumental {self.clean_instrumental_model}).{self.lossless_output_format}"
-    instrumental_path = os.path.join(track_output_dir, f"{artist_title} {name}")
-    vocals_path = os.path.join(
-        stems_dir, f"{artist_title} (Vocals {self.clean_instrumental_model}).{self.lossless_output_format}"
+    instrumental_path = os.path.join(
+        track_output_dir, f"{artist_title} (Instrumental {INSTRUMENTAL_PRESET}).{self.lossless_output_format}"
     )
-    if not (self._file_exists(instrumental_path) and self._file_exists(vocals_path)):
-        separator.load_model(model_filename=self.clean_instrumental_model)
+    vocals_path = os.path.join(stems_dir, f"{artist_title} (Vocals {VOCALS_MODEL}).{self.lossless_output_format}")
+
+    if not self._file_exists(vocals_path):
+        separator.load_model(model_filename=VOCALS_MODEL)
         for file in separator.separate(audio_file):
-            tag = os.path.basename(file).lower()
-            if "(vocals)" in tag:
+            if "_(vocals)_" in os.path.basename(file).lower():
                 shutil.move(file, vocals_path)
-            elif "(instrumental)" in tag or "(other)" in tag:
-                shutil.move(file, instrumental_path)
+
+    if not self._file_exists(instrumental_path):
+        ensemble = Separator(
+            log_level=self.log_level,
+            log_formatter=self.log_formatter,
+            model_file_dir=self.model_file_dir,
+            output_format=self.lossless_output_format,
+            output_dir=stems_dir,
+            ensemble_preset=INSTRUMENTAL_PRESET,
+            **_separator_kwargs(),
+        )
+        ensemble.load_model()
+        for file in ensemble.separate(audio_file):
+            path = file if os.path.isabs(file) else os.path.join(stems_dir, file)
+            if "_(instrumental)_" in os.path.basename(path).lower():
+                shutil.move(path, instrumental_path)
+            else:
+                os.remove(path)  # the ensemble's vocals, not used
+
     found = {"vocals": vocals_path, "instrumental": instrumental_path}
     return {stem: path for stem, path in found.items() if os.path.isfile(path)}
 
@@ -64,7 +86,7 @@ def separate_audio(
 ) -> Dict[str, Any]:
     """Separates uploaded audio into the croonify-style three tracks.
 
-    The tracks, after karaoke-gen's own defaults apart from the first model:
+    The tracks:
     - clean_instrumental: vocals fully removed ("no vocals" track)
     - backing_vocals + combined_instrumentals: instrumental + backing/harmony
       vocals mixed back in ("with backing vocals" track)
@@ -83,11 +105,14 @@ def separate_audio(
         log_formatter=None,
         model_file_dir=os.path.join(cache_dir, "audio-separator-models"),
         lossless_output_format="flac",
-        clean_instrumental_model=CLEAN_INSTRUMENTAL_MODEL,
-        backing_vocals_models=["mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"],
+        clean_instrumental_model=VOCALS_MODEL,
+        backing_vocals_models=[],
         other_stems_models=[],
         ffmpeg_base_command="ffmpeg -y -hide_banner -nostats -loglevel error",
     )
+    # karaoke-gen runs the lead/backing split with this preset in place of
+    # backing_vocals_models.
+    processor.karaoke_preset = KARAOKE_PRESET
     return processor.process_audio_separation(
         audio_file=audio_filepath,
         artist_title=base_name,

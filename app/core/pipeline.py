@@ -29,7 +29,7 @@ from app.core.reference_first_corrector import ReferenceFirstCorrector, build_co
 from app.core.screens import generate_title_and_end_screens
 from app.core.separation import separate_audio
 from app.core.vaapi import enable_vaapi_for_lyrics_video
-from app.core.video_master import build_picture, mux_variant
+from app.core.video_master import build_picture, mux_variant, render_lyrics_video_at_output_size
 from app.core.youtube import download_youtube_audio
 from app.transcribers import build_transcribers
 
@@ -196,11 +196,6 @@ def _finalize_and_export(
 
     want_mp4 = output_format in ("mp4", "both")
     want_cdg = output_format in ("cdg", "both")
-    # Chosen when the job was created and kept in job_meta.json, so a reprocess,
-    # realign or regenerate makes the same sizes. Jobs from before the choice
-    # existed made both.
-    resolution = _read_job_meta(cache_job_dir).get("output_resolution", "both")
-
     if want_mp4:
         finalize_jobs = [("with_vocals", audio_filepath)]
         if backing_vocals_audio:
@@ -239,18 +234,14 @@ def _finalize_and_export(
     # The picture (title screen, lyrics video, end screen) is the same for
     # every variant, so it is encoded once and each variant only gets its own
     # audio. See app/core/video_master.py.
-    picture_4k = picture_720p = None
+    picture = os.path.join(cache_job_dir, f"{base_name} (Picture 720p).mp4")
     if want_mp4:
-        picture_4k = os.path.join(cache_job_dir, f"{base_name} (Picture 4k).mp4") if resolution != "720p" else None
-        picture_720p = os.path.join(cache_job_dir, f"{base_name} (Picture 720p).mp4") if resolution != "4k" else None
         build_picture(
             logger,
             title_mov=os.path.join(cache_job_dir, f"{base_name} (Title).mov"),
             lyrics_video=os.path.join(cache_job_dir, f"{base_name} (With Vocals).mkv"),
             end_mov=os.path.join(cache_job_dir, f"{base_name} (End).mov"),
-            resolution=resolution,
-            out_4k=picture_4k or "",
-            out_720p=picture_720p or "",
+            out=picture,
         )
 
     # (Karaoke).lrc is only needed by the CDG step.
@@ -261,22 +252,16 @@ def _finalize_and_export(
         os.makedirs(variant_dir, exist_ok=True)
 
         if want_mp4 and variant_key != "cdg_only":
-            out_4k = os.path.join(variant_dir, f"{base_name} (Final Karaoke Lossy 4k).mp4")
-            out_720p = os.path.join(variant_dir, f"{base_name} (Final Karaoke Lossy 720p).mp4")
+            out = os.path.join(variant_dir, f"{base_name} (Final Karaoke Lossy 720p).mp4")
             mux_variant(
                 logger,
                 title_mov=os.path.join(cache_job_dir, f"{base_name} (Title).mov"),
                 end_mov=os.path.join(cache_job_dir, f"{base_name} (End).mov"),
                 audio=variant_audio,
-                picture_4k=picture_4k,
-                picture_720p=picture_720p,
-                out_4k=out_4k,
-                out_720p=out_720p,
+                picture=picture,
+                out=out,
             )
-            if picture_4k:
-                outputs[f"video_{variant_key}"] = out_4k
-            if picture_720p:
-                outputs[f"video_{variant_key}_720p"] = out_720p
+            outputs[f"video_{variant_key}_720p"] = out
 
         if want_cdg and variant_key == cdg_variant_key:
             for suffix in shared_suffixes:
@@ -312,17 +297,11 @@ def _finalize_and_export(
     # other), so copying them into one shared directory as-is would
     # silently overwrite each other - disambiguated with a label suffix.
     variant_labels = {
-        "video_with_vocals": "With Vocals",
         "video_with_vocals_720p": "With Vocals 720p",
-        "video_backing_vocals": "Backing Vocals Only",
         "video_backing_vocals_720p": "Backing Vocals Only 720p",
-        "video_no_vocals": "No Vocals",
         "video_no_vocals_720p": "No Vocals 720p",
-        "video_vocals_only": "Vocals Only",
         "video_vocals_only_720p": "Vocals Only 720p",
-        "video_lead_vocals_only": "Lead Vocals Only",
         "video_lead_vocals_only_720p": "Lead Vocals Only 720p",
-        "video_backing_vocals_no_music": "Backing Vocals Only, No Music",
         "video_backing_vocals_no_music_720p": "Backing Vocals Only, No Music 720p",
         "cdg_zip": "CDG",
     }
@@ -358,7 +337,6 @@ def run_pipeline(
     end_image_path: Optional[str] = None,
     intro_seconds: Optional[float] = None,
     end_seconds: Optional[float] = None,
-    output_resolution: str = "4k",
 ) -> Dict[str, str]:
     """Runs one job end to end: transcription/timing, audio separation into
     the three croonify-style tracks (with vocals / with backing vocals / no
@@ -376,6 +354,7 @@ def run_pipeline(
     """
     base_name = f"{sanitize_filename(artist)} - {sanitize_filename(title)}"
     enable_vaapi_for_lyrics_video()
+    render_lyrics_video_at_output_size()
     install_page_layout()
     set_verses(lyrics_text)
 
@@ -423,7 +402,6 @@ def run_pipeline(
         styles["intro"]["video_duration"] = intro_seconds
     if end_seconds is not None:
         styles["end"]["video_duration"] = end_seconds
-    _write_job_meta(cache_job_dir, output_resolution=output_resolution)
     job_styles_json = os.path.join(cache_job_dir, "styles.json")
     with open(job_styles_json, "w") as f:
         json.dump(styles, f)
@@ -496,10 +474,8 @@ def run_pipeline(
         generate_cdg=False,  # CDG is produced by KaraokeFinalise below, not here
         render_video=True,   # Produces the "(With Vocals)" reference video KaraokeFinalise needs
         add_countdown=False,
-        # VideoGenerator's title/end screens are hardcoded to 4K (3840x2160,
-        # see app/core/screens.py) - the karaoke video must match or
-        # KaraokeFinalise's final ffmpeg concat fails ("Reinit context" /
-        # exit 234, confirmed by running it: the default here is "360p").
+        # The layout coordinates, not the frame size: the font size and positions
+        # in the styles are for 4K (see render_lyrics_video_at_output_size).
         video_resolution="4k",
     )
     transcriber_config = TranscriberConfig(
@@ -782,6 +758,7 @@ def _regenerate_lyrics_video_and_export(
 
     job_manager.set_stage(job_id, "re-rendering lyrics video")
     enable_vaapi_for_lyrics_video()
+    render_lyrics_video_at_output_size()
     video_gen = VideoGenerator(
         output_dir=cache_job_dir,
         cache_dir=settings.cache_dir,

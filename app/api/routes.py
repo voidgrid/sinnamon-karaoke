@@ -129,15 +129,12 @@ async def create_job(
     lyrics_background_image: Optional[UploadFile] = File(None),
     end_image: Optional[UploadFile] = File(None),
     # Silence before and after the song, as the length of the title and end
-    # screens, and which size of video to make (4K or 720p, not both).
+    # screens.
     intro_seconds: float = Form(3),
     end_seconds: float = Form(3),
-    output_resolution: str = Form("4k"),
 ):
     if output_format not in ("mp4", "cdg", "both"):
         raise HTTPException(status_code=400, detail="output_format must be 'mp4', 'cdg', or 'both'")
-    if output_resolution not in ("4k", "720p", "both"):
-        raise HTTPException(status_code=400, detail="output_resolution must be '4k', '720p' or 'both'")
     if not (1 <= intro_seconds <= 60 and 1 <= end_seconds <= 60):
         raise HTTPException(status_code=400, detail="intro_seconds and end_seconds must be between 1 and 60")
     # Real guard, not just cosmetic - the UI also disables submission while a
@@ -183,7 +180,6 @@ async def create_job(
             end_image_path=end_image_path,
             intro_seconds=intro_seconds,
             end_seconds=end_seconds,
-            output_resolution=output_resolution,
         ),
     )
 
