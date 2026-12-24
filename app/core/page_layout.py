@@ -13,7 +13,7 @@ Blank lines in the pasted lyrics mark verses (user, 2026-12-20). A page then
 never runs across one, and a verse too long for a page is split evenly.
 
 This overrides two karaoke-gen methods at run time, like the other overrides
-(checked against karaoke-gen 0.296.0).
+(checked against karaoke-gen 0.303.0).
 """
 
 from karaoke_gen.lyrics_transcriber.output.ass.config import LineState, LineTimingInfo

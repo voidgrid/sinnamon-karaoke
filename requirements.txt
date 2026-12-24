@@ -1,7 +1,7 @@
 fastapi>=0.115
 uvicorn[standard]>=0.32
 python-multipart>=0.0.9
-karaoke-gen[local-whisper]==0.296.0
+karaoke-gen[local-whisper]==0.303.0
 # Transcription engine (app/transcribers/faster_whisper.py). On an NVIDIA GPU
 # it also needs CUDA 12 cuBLAS and cuDNN, which Dockerfile.idoru installs into
 # their own directory; without them it runs on CPU.

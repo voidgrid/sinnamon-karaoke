@@ -97,7 +97,7 @@ def separate_audio(
     drums/bass/guitar stems, and skipping it avoids an extra htdemucs pass.
     """
     _enable_intel_gpu_for_separation()
-    # Checked against karaoke-gen 0.296.0, like the other overrides.
+    # Checked against karaoke-gen 0.303.0, like the other overrides.
     AudioProcessor._separate_clean_instrumental = _separate_clean_instrumental
     processor = AudioProcessor(
         logger=logger,
